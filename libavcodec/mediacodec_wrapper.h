@@ -240,6 +240,17 @@ struct FFAMediaCodec {
     int (*setAsyncNotifyCallback)(FFAMediaCodec *codec,
                                   const FFAMediaCodecOnAsyncNotifyCallback *callback,
                                   void *userdata);
+
+    /* Only implemented by the NDK backend, the functions below return
+     * AVERROR(ENOSYS) or NULL if they are not available. Windows are
+     * ANativeWindow pointers. */
+    // Introduced in Android API 23
+    int (*setOutputSurface)(FFAMediaCodec *codec, void *native_window);
+    // Introduced in Android API 26
+    int (*createInputSurface)(FFAMediaCodec *codec, void **native_window);
+    int (*setParameters)(FFAMediaCodec *codec, const FFAMediaFormat *params);
+    // Introduced in Android API 28
+    FFAMediaFormat *(*getInputFormat)(FFAMediaCodec *codec);
 };
 
 static inline char *ff_AMediaCodec_getName(FFAMediaCodec *codec)
@@ -357,6 +368,30 @@ static inline int ff_AMediaCodec_getConfigureFlagEncode(FFAMediaCodec *codec)
 static inline int ff_AMediaCodec_cleanOutputBuffers(FFAMediaCodec *codec)
 {
     return codec->cleanOutputBuffers(codec);
+}
+
+/* Make a running decoder render into another window. Success does not mean that
+ * the pictures it has already decoded can still be rendered, flush it before. */
+static inline int ff_AMediaCodec_setOutputSurface(FFAMediaCodec *codec, void *native_window)
+{
+    return codec->setOutputSurface ? codec->setOutputSurface(codec, native_window) : AVERROR(ENOSYS);
+}
+
+/* Create the input window of an encoder, between configure() and start().
+ * To be released with ANativeWindow_release(). */
+static inline int ff_AMediaCodec_createInputSurface(FFAMediaCodec *codec, void **native_window)
+{
+    return codec->createInputSurface ? codec->createInputSurface(codec, native_window) : AVERROR(ENOSYS);
+}
+
+static inline int ff_AMediaCodec_setParameters(FFAMediaCodec *codec, const FFAMediaFormat *params)
+{
+    return codec->setParameters ? codec->setParameters(codec, params) : AVERROR(ENOSYS);
+}
+
+static inline FFAMediaFormat *ff_AMediaCodec_getInputFormat(FFAMediaCodec *codec)
+{
+    return codec->getInputFormat ? codec->getInputFormat(codec) : NULL;
 }
 
 static inline int ff_AMediaCodec_signalEndOfInputStream(FFAMediaCodec *codec)

@@ -1962,6 +1962,14 @@ typedef struct FFAMediaCodecNdk {
     media_status_t (*signalEndOfInputStream)(AMediaCodec *);
     media_status_t (*setAsyncNotifyCallback)(AMediaCodec *,
             struct AMediaCodecOnAsyncNotifyCallback callback, void *userdata);
+    media_status_t (*createInputSurface)(AMediaCodec *, ANativeWindow **surface);
+    media_status_t (*setParameters)(AMediaCodec *, const AMediaFormat *params);
+
+    // Available since API level 23.
+    media_status_t (*setOutputSurface)(AMediaCodec *, ANativeWindow *surface);
+
+    // Available since API level 28.
+    AMediaFormat *(*getInputFormat)(AMediaCodec *);
 } FFAMediaCodecNdk;
 
 static const FFAMediaFormat media_format_ndk;
@@ -2200,6 +2208,10 @@ static inline FFAMediaCodec *ndk_codec_create(int method, const char *arg) {
     GET_SYMBOL(setInputSurface)
     GET_SYMBOL(signalEndOfInputStream)
     GET_SYMBOL(setAsyncNotifyCallback)
+    GET_SYMBOL(createInputSurface)
+    GET_SYMBOL(setParameters)
+    GET_SYMBOL(setOutputSurface)
+    GET_SYMBOL(getInputFormat)
 
 #undef GET_SYMBOL
 
@@ -2455,6 +2467,67 @@ static int mediacodec_ndk_cleanOutputBuffers(FFAMediaCodec *ctx)
     return 0;
 }
 
+static int mediacodec_ndk_setOutputSurface(FFAMediaCodec *ctx, void *native_window)
+{
+    FFAMediaCodecNdk *codec = (FFAMediaCodecNdk *)ctx;
+    media_status_t status;
+
+    if (!codec->setOutputSurface)
+        return AVERROR(ENOSYS);
+    if (!native_window)
+        return AVERROR(EINVAL);
+
+    status = codec->setOutputSurface(codec->impl, native_window);
+    if (status != AMEDIA_OK)
+        av_log(codec, AV_LOG_ERROR, "setOutputSurface failed, %d\n", status);
+
+    return media_status_to_error(status);
+}
+
+static int mediacodec_ndk_createInputSurface(FFAMediaCodec *ctx, void **native_window)
+{
+    FFAMediaCodecNdk *codec = (FFAMediaCodecNdk *)ctx;
+    ANativeWindow *window = NULL;
+    media_status_t status;
+
+    if (!codec->createInputSurface)
+        return AVERROR(ENOSYS);
+
+    status = codec->createInputSurface(codec->impl, &window);
+    if (status != AMEDIA_OK || !window) {
+        av_log(codec, AV_LOG_ERROR, "createInputSurface failed, %d\n", status);
+        return status != AMEDIA_OK ? media_status_to_error(status) : AVERROR_EXTERNAL;
+    }
+    *native_window = window;
+
+    return 0;
+}
+
+static int mediacodec_ndk_setParameters(FFAMediaCodec *ctx, const FFAMediaFormat *params)
+{
+    FFAMediaCodecNdk *codec = (FFAMediaCodecNdk *)ctx;
+    media_status_t status;
+
+    if (!codec->setParameters)
+        return AVERROR(ENOSYS);
+    if (params->class != &amediaformat_ndk_class)
+        return AVERROR(EINVAL);
+
+    status = codec->setParameters(codec->impl, ((const FFAMediaFormatNdk *)params)->impl);
+    if (status != AMEDIA_OK)
+        av_log(codec, AV_LOG_ERROR, "setParameters failed, %d\n", status);
+
+    return media_status_to_error(status);
+}
+
+static FFAMediaFormat *mediacodec_ndk_getInputFormat(FFAMediaCodec *ctx)
+{
+    FFAMediaCodecNdk *codec = (FFAMediaCodecNdk *)ctx;
+    AMediaFormat *format = codec->getInputFormat ? codec->getInputFormat(codec->impl) : NULL;
+
+    return format ? mediaformat_ndk_create(format) : NULL;
+}
+
 static int mediacodec_ndk_signalEndOfInputStream(FFAMediaCodec *ctx)
 {
     FFAMediaCodecNdk *codec = (FFAMediaCodecNdk *)ctx;
@@ -2624,6 +2697,11 @@ static const FFAMediaCodec media_codec_ndk = {
     .getConfigureFlagEncode = mediacodec_ndk_getConfigureFlagEncode,
     .cleanOutputBuffers = mediacodec_ndk_cleanOutputBuffers,
     .signalEndOfInputStream = mediacodec_ndk_signalEndOfInputStream,
+
+    .setOutputSurface = mediacodec_ndk_setOutputSurface,
+    .createInputSurface = mediacodec_ndk_createInputSurface,
+    .setParameters = mediacodec_ndk_setParameters,
+    .getInputFormat = mediacodec_ndk_getInputFormat,
     .setAsyncNotifyCallback = mediacodec_ndk_setAsyncNotifyCallback,
 };
 
