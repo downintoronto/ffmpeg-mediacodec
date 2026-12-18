@@ -80,6 +80,8 @@ typedef struct MediaCodecDecContext {
     atomic_int serial;
 
     bool use_ndk_codec;
+    /* P010 output was requested from the codec */
+    bool p010;
     /* Ask for asynchronous mode, used if queue is set after initializing */
     bool async;
     struct MediaCodecDecQueue *queue;

@@ -240,6 +240,10 @@ if @code{av_jni_get_java_vm()} returns NULL.
 Use the asynchronous mode of the NDK when decoding to memory, which is much
 faster for 10-bit video. Enabled by default, needs Android 9.
 
+@item p010 @var{boolean}
+Output video with more than 8 bits per sample as @code{p010} when decoding to
+memory. Enabled by default. When disabled, the codec reduces it to 8 bits.
+
 @item codec_name @var{string}
 Use the codec with this name, for example @code{c2.qti.hevc.decoder.low_latency}.
 By default the system chooses, which normally means the first hardware decoder.

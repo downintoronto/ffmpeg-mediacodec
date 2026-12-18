@@ -64,6 +64,7 @@ typedef struct MediaCodecContext {
 
     int use_ndk_codec;
     int async_mode;
+    int p010;
     char *codec_name;
     // Ref. MediaFormat KEY_OPERATING_RATE
     int operating_rate;
@@ -592,6 +593,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
     s->ctx->use_ndk_codec = s->use_ndk_codec;
     s->ctx->requested_name = s->codec_name;
     s->ctx->async = s->async_mode;
+    s->ctx->p010 = s->p010;
 
     if ((ret = ff_mediacodec_dec_init(avctx, s->ctx, codec_mime, format)) < 0) {
         s->ctx = NULL;
@@ -743,6 +745,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
                    OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
     { "ndk_async", "Use NDK MediaCodec in async mode when decoding to memory",
                    OFFSET(async_mode), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
+    { "p010", "Keep 10 bits when decoding to memory, by asking for P010",
+              OFFSET(p010), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
     { "codec_name", "Select codec by name",
                     OFFSET(codec_name), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",

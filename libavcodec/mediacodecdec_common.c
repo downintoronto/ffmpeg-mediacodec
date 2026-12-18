@@ -198,6 +198,7 @@ enum {
     COLOR_FormatYUV420Planar                              = 0x13,
     COLOR_FormatYUV420SemiPlanar                          = 0x15,
     COLOR_FormatYCbYCr                                    = 0x19,
+    COLOR_FormatYUVP010                                   = 0x36,
     COLOR_FormatAndroidOpaque                             = 0x7F000789,
     COLOR_QCOM_FormatYUV420SemiPlanar                     = 0x7fa30c00,
     COLOR_QCOM_FormatYUV420SemiPlanar32m                  = 0x7fa30c04,
@@ -220,6 +221,7 @@ static const struct {
     { COLOR_QCOM_FormatYUV420PackedSemiPlanar64x32Tile2m8ka, AV_PIX_FMT_NV12    },
     { COLOR_TI_FormatYUV420PackedSemiPlanar,                 AV_PIX_FMT_NV12    },
     { COLOR_TI_FormatYUV420PackedSemiPlanarInterlaced,       AV_PIX_FMT_NV12    },
+    { COLOR_FormatYUVP010,                                   AV_PIX_FMT_P010    },
     { 0 }
 };
 
@@ -705,6 +707,11 @@ static int mediacodec_wrap_sw_video_buffer(AVCodecContext *avctx,
     case COLOR_QCOM_FormatYUV420PackedSemiPlanar64x32Tile2m8ka:
         ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar_64x32Tile2m8ka(avctx, s, data, size, info, frame);
         break;
+    case COLOR_FormatYUVP010:
+        ret = ff_mediacodec_sw_buffer_copy_p010(avctx, s, data, size, info, frame);
+        if (ret < 0)
+            goto done;
+        break;
     default:
         av_log(avctx, AV_LOG_ERROR, "Unsupported color format 0x%x (value=%d)\n",
             s->color_format, s->color_format);
@@ -821,6 +828,9 @@ static int mediacodec_dec_parse_video_format(AVCodecContext *avctx, MediaCodecDe
         goto fail;
     }
 
+    if (s->color_format == COLOR_FormatYUVP010)
+        s->stride = FFMAX(s->stride, s->width * 2);
+
     /* Until the codec signals a format change, the output format is the one
      * set up by configure(), before the codec has seen any input. Its crop
      * rectangle, display size and color description do not describe the
@@ -830,6 +840,13 @@ static int mediacodec_dec_parse_video_format(AVCodecContext *avctx, MediaCodecDe
     if (!s->has_output_format) {
         av_freep(&format);
         return 0;
+    }
+
+    if (s->p010 && !s->surface && s->color_format != COLOR_FormatYUVP010) {
+        av_log(avctx, AV_LOG_WARNING, "%s does not output P010 (color format 0x%x), "
+               "the video is reduced to 8 bits\n", s->codec_name, s->color_format);
+        avctx->bits_per_raw_sample = 8;
+        s->p010 = false;
     }
 
     /* Optional fields */
@@ -1100,6 +1117,16 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
     if (ret < 0)
         goto fail;
 
+    /* Left alone, codecs convert 10-bit video to 8 bits in memory. With a surface
+     * there is nothing to ask for, the pictures stay in the codec's own format. */
+    if (avctx->codec_type != AVMEDIA_TYPE_VIDEO || s->surface ||
+        avctx->bits_per_raw_sample <= 8)
+        s->p010 = false;
+    else if (s->p010)
+        ff_AMediaFormat_setInt32(format, "color-format", COLOR_FormatYUVP010);
+    else
+        avctx->bits_per_raw_sample = 8;
+
     if (s->async && s->use_ndk_codec && !s->surface &&
         avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
         ret = queue_init(s);
@@ -1115,6 +1142,9 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
             "Failed to configure codec %s (status = %d) with format %s\n",
             s->codec_name, status, desc);
         av_freep(&desc);
+        if (s->p010)
+            av_log(avctx, AV_LOG_ERROR, "The codec may not support P010 output. "
+                   "-p010 0 lets it reduce the video to 8 bits.\n");
 
         ret = AVERROR_EXTERNAL;
         goto fail;

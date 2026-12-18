@@ -23,7 +23,9 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include "libavutil/common.h"
 #include "libavutil/frame.h"
+#include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
 
 #include "avcodec.h"
@@ -336,4 +338,31 @@ void ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar_64x32Tile2m8ka(AVCod
         }
         height -= QCOM_TILE_HEIGHT;
     }
+}
+
+int ff_mediacodec_sw_buffer_copy_p010(AVCodecContext *avctx,
+                                      MediaCodecDecContext *s,
+                                      const uint8_t *data,
+                                      size_t size,
+                                      FFAMediaCodecBufferInfo *info,
+                                      AVFrame *frame)
+{
+    /* Two bytes per sample, and a pair of chroma samples for every two columns */
+    for (int i = 0; i < 2; i++) {
+        const int width   = i ? FFALIGN(avctx->width, 2) * 2 : avctx->width * 2;
+        const int height  = AV_CEIL_RSHIFT(avctx->height, i);
+        const int rows    = (i ? s->slice_height : 0) + (s->crop_top >> i);
+        const size_t from = info->offset + (size_t)s->stride * rows + (s->crop_left & ~i) * 2;
+
+        if (from + (size_t)s->stride * (height - 1) + width > size) {
+            av_log(avctx, AV_LOG_ERROR, "The P010 buffer is too small: %zu bytes for "
+                   "stride %d, slice height %d\n", size, s->stride, s->slice_height);
+            return AVERROR_EXTERNAL;
+        }
+
+        av_image_copy_plane(frame->data[i], frame->linesize[i],
+                            data + from, s->stride, width, height);
+    }
+
+    return 0;
 }
