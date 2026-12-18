@@ -104,6 +104,8 @@ typedef struct MediaCodecEncContext {
     int level;
     int pts_as_dts;
     int extract_extradata;
+    /* Only used to get the extradata for another encoder, with the same size */
+    int is_helper;
     int reorder_delay;
     // Ref. MediaFormat KEY_OPERATING_RATE
     int operating_rate;
@@ -727,7 +729,7 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
     ff_AMediaFormat_setString(format, "mime", codec_mime);
     // Workaround the alignment requirement of mediacodec. We can't do it
     // silently for AV_PIX_FMT_MEDIACODEC.
-    if (avctx->pix_fmt != AV_PIX_FMT_MEDIACODEC &&
+    if (avctx->pix_fmt != AV_PIX_FMT_MEDIACODEC && !s->is_helper &&
         (avctx->codec_id == AV_CODEC_ID_H264 ||
          avctx->codec_id == AV_CODEC_ID_HEVC)) {
         s->width = FFALIGN(avctx->width, 16);
@@ -736,7 +738,7 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         s->width = avctx->width;
         s->height = avctx->height;
         if (s->width % 16 || s->height % 16)
-            av_log(avctx, s->zero_copy ? AV_LOG_VERBOSE : AV_LOG_WARNING,
+            av_log(avctx, s->zero_copy || s->is_helper ? AV_LOG_VERBOSE : AV_LOG_WARNING,
                     "Video size %dx%d isn't align to 16, it may have device compatibility issue\n",
                     s->width, s->height);
     }
@@ -1334,6 +1336,55 @@ static int mediacodec_restart(AVCodecContext *avctx, const FFAMediaFormat *forma
     return ret;
 }
 
+/* Some containers need the parameter sets before the first packet, and with a
+ * window there is no frame that could be encoded to get them. So let a second
+ * encoder with the same settings encode one from memory. Its parameter sets are
+ * the same, which they have to be: after seeking, decoders only have these. */
+static int mediacodec_borrow_extradata(AVCodecContext *avctx)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    AVCodecContext *helper = avcodec_alloc_context3(avctx->codec);
+    int ret;
+
+    if (!helper)
+        return AVERROR(ENOMEM);
+
+    ret = av_opt_copy(helper, avctx);
+    if (ret >= 0)
+        ret = av_opt_copy(helper->priv_data, s);
+    if (ret < 0)
+        goto end;
+
+    ((MediaCodecEncContext *)helper->priv_data)->is_helper  = 1;
+    ((MediaCodecEncContext *)helper->priv_data)->async_mode = 0;
+    helper->pix_fmt   = ((AVHWFramesContext *)avctx->hw_frames_ctx->data)->sw_format;
+    helper->width     = avctx->width;
+    helper->height    = avctx->height;
+    helper->time_base = avctx->time_base;
+    helper->framerate = avctx->framerate;
+    helper->sample_aspect_ratio = avctx->sample_aspect_ratio;
+
+    ret = avcodec_open2(helper, avctx->codec, NULL);
+    if (ret < 0)
+        goto end;
+
+    if (helper->extradata_size > 0) {
+        avctx->extradata = av_mallocz(helper->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!avctx->extradata) {
+            ret = AVERROR(ENOMEM);
+            goto end;
+        }
+        memcpy(avctx->extradata, helper->extradata, helper->extradata_size);
+        avctx->extradata_size = helper->extradata_size;
+    }
+
+end:
+    if (ret < 0)
+        av_log(avctx, AV_LOG_ERROR, "Cannot get the extradata, %s\n", av_err2str(ret));
+    avcodec_free_context(&helper);
+    return ret;
+}
+
 static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFormat *format)
 {
     MediaCodecEncContext *s = avctx->priv_data;
@@ -1344,6 +1395,9 @@ static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFo
 
     if (!(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER))
         return 0;
+
+    if (s->zero_copy && extract_extradata_support(avctx))
+        return mediacodec_borrow_extradata(avctx);
 
     // Send dummy frame and receive a packet doesn't work in async mode
     if (s->async_mode || !s->extract_extradata) {
