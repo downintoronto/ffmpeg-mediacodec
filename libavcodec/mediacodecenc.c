@@ -126,6 +126,7 @@ typedef struct MediaCodecEncContext {
     int stop_collecting;
     AVFifo *collected;
 
+    int qp;
     int qp_i_min;
     int qp_p_min;
     int qp_b_min;
@@ -525,10 +526,27 @@ static void mediacodec_uninit_async_state(AVCodecContext *avctx)
 
 static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFormat *format);
 
-static void mediacodec_set_qp_range(AVCodecContext *avctx,
-                                    FFAMediaFormat *format)
+static int mediacodec_set_qp_range(AVCodecContext *avctx,
+                                   FFAMediaFormat *format)
 {
     MediaCodecEncContext *s = avctx->priv_data;
+    const int max_qp = avctx->codec_id == AV_CODEC_ID_H264 ||
+                       avctx->codec_id == AV_CODEC_ID_HEVC ? 51 : 255;
+
+    /* MediaCodec has no mode for a constant quantizer, but with these limits the
+     * rate control has no choice. A limit of 0 counts as none. */
+    if (!s->qp || s->qp > max_qp) {
+        av_log(avctx, AV_LOG_ERROR, "The option qp has to be between 1 and %d\n", max_qp);
+        return AVERROR(EINVAL);
+    }
+    if (s->qp > 0) {
+        ff_AMediaFormat_setInt32(format, "video-qp-i-min", s->qp);
+        ff_AMediaFormat_setInt32(format, "video-qp-i-max", s->qp);
+        ff_AMediaFormat_setInt32(format, "video-qp-p-min", s->qp);
+        ff_AMediaFormat_setInt32(format, "video-qp-p-max", s->qp);
+        ff_AMediaFormat_setInt32(format, "video-qp-b-min", s->qp);
+        ff_AMediaFormat_setInt32(format, "video-qp-b-max", s->qp);
+    }
 
     // Handle common options in AVCodecContext first.
     if (avctx->qmin >= 0) {
@@ -556,6 +574,8 @@ static void mediacodec_set_qp_range(AVCodecContext *avctx,
         ff_AMediaFormat_setInt32(format, "video-qp-p-max", s->qp_p_max);
     if (s->qp_b_max >= 0)
         ff_AMediaFormat_setInt32(format, "video-qp-b-max", s->qp_b_max);
+
+    return 0;
 }
 
 /* The profile has to match the bit depth of the input. If it does not, codecs
@@ -807,14 +827,17 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
     if (ret != COLOR_TRANSFER_UNSPECIFIED)
         ff_AMediaFormat_setInt32(format, "color-transfer", ret);
 
-    if (avctx->bit_rate)
-        ff_AMediaFormat_setInt32(format, "bitrate", avctx->bit_rate);
+    /* Codecs want a bitrate even if it has no effect */
+    if (avctx->bit_rate || s->qp > 0)
+        ff_AMediaFormat_setInt32(format, "bitrate", avctx->bit_rate ? avctx->bit_rate : 200000);
     if (s->bitrate_mode >= 0) {
         ff_AMediaFormat_setInt32(format, "bitrate-mode", s->bitrate_mode);
         if (s->bitrate_mode == BITRATE_MODE_CQ && avctx->global_quality > 0)
             ff_AMediaFormat_setInt32(format, "quality", avctx->global_quality);
     }
-    mediacodec_set_qp_range(avctx, format);
+    ret = mediacodec_set_qp_range(avctx, format);
+    if (ret < 0)
+        goto bailout;
 
     mediacodec_set_frame_rate(avctx, format);
 
@@ -1581,6 +1604,8 @@ static const FFCodecDefault mediacodec_defaults[] = {
                     OFFSET(pts_as_dts), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VE },                         \
     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",    \
                     OFFSET(operating_rate), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VE },                  \
+    { "qp", "Constant quantization parameter for all frames, whatever the bitrate is",                      \
+                    OFFSET(qp), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 255, VE },                                \
     { "qp_i_min", "minimum quantization parameter for I frame",                                             \
                     OFFSET(qp_i_min), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE },                      \
     { "qp_p_min", "minimum quantization parameter for P frame",                                             \
