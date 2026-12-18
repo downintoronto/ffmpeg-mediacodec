@@ -54,6 +54,9 @@
  * looks ahead */
 #define MAX_FRAMES_WITHOUT_OUTPUT 120
 
+/* Settings of Qualcomm's encoders */
+#define KEY_BITRATE_BOOST "vendor.qti-ext-enc-bitrate-boost-margin.value"
+
 enum BitrateMode {
     /* Constant quality mode */
     BITRATE_MODE_CQ = 0,
@@ -133,6 +136,7 @@ typedef struct MediaCodecEncContext {
     int qp_i_max;
     int qp_p_max;
     int qp_b_max;
+    int bitrate_boost;
     AVDictionary *format_params;
 } MediaCodecEncContext;
 
@@ -870,6 +874,9 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
 
     if (s->operating_rate > 0)
         ff_AMediaFormat_setInt32(format, "operating-rate", s->operating_rate);
+
+    if (s->bitrate_boost >= 0)
+        ff_AMediaFormat_setInt32(format, KEY_BITRATE_BOOST, s->bitrate_boost);
 
     ret = ff_AMediaFormat_setParams(format, s->format_params, avctx);
     if (ret < 0)
@@ -1618,6 +1625,9 @@ static const FFCodecDefault mediacodec_defaults[] = {
                     OFFSET(qp_p_max), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE },                      \
     { "qp_b_max", "maximum quantization parameter for B frame",                                             \
                     OFFSET(qp_b_max), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE },                      \
+    { "bitrate_boost", "Percentage by which VBR may exceed the bitrate, -1 for the default of the codec "   \
+                    "(Qualcomm)",                                                                           \
+                    OFFSET(bitrate_boost), AV_OPT_TYPE_INT, {.i64 = 0}, -1, 100, VE },                      \
     { "format_params", "More MediaFormat entries for the codec, a :-separated list of key=value",           \
                     OFFSET(format_params), AV_OPT_TYPE_DICT, {0}, 0, 0, VE },                               \
     FF_DTS_GEN_REORDER_DELAY_OPTION(OFFSET(reorder_delay), VE),                                             \

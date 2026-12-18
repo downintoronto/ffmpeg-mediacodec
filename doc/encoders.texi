@@ -3665,6 +3665,15 @@ Codecs ignore entries that they do not know or that have the wrong type. There i
 warning if that happens to a vendor-specific one.
 @end table
 
+The following options only have an effect on the encoders of Qualcomm:
+
+@table @option
+@item bitrate_boost @var{integer}
+Percentage by which the variable bitrate mode may exceed the bitrate. Encoders
+only know a few steps. The default is 0. @code{-1} leaves it to the codec, which
+usually means 25.
+@end table
+
 @subsection Examples
 
 @itemize
