@@ -380,7 +380,6 @@ int ff_AMediaCodecProfile_getProfileFromAVCodecContext(AVCodecContext *avctx)
     (void)VP9Profile2HDR10Plus;
     (void)VP9Profile3HDR10Plus;
     (void)MPEG4ProfileSimpleFace;
-    (void)AV1ProfileMain10;
     (void)AV1ProfileMain10HDR10;
     (void)AV1ProfileMain10HDR10Plus;
 
@@ -470,7 +469,7 @@ int ff_AMediaCodecProfile_getProfileFromAVCodecContext(AVCodecContext *avctx)
         switch (avctx->profile)
         {
         case AV_PROFILE_AV1_MAIN:
-            return AV1ProfileMain8;
+            return avctx->bits_per_raw_sample > 8 ? AV1ProfileMain10 : AV1ProfileMain8;
         case AV_PROFILE_AV1_HIGH:
         case AV_PROFILE_AV1_PROFESSIONAL:
         default:

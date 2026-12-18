@@ -29,6 +29,7 @@
 #include "libavutil/common.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
+#include "libavutil/pixdesc.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/internal.h"
@@ -53,6 +54,10 @@ typedef struct MediaCodecContext {
     MediaCodecDecContext *ctx;
 
     AVPacket buffered_pkt;
+
+    /* Sample format found in the stream headers, 0 and -1 if unknown */
+    int bit_depth;
+    int chroma_format_idc;
 
     int delay_flush;
     int amlogic_mpeg2_api23_workaround;
@@ -155,6 +160,7 @@ static void set_color_from_vui(AVCodecContext *avctx, const H2645VUI *vui)
 #if CONFIG_H264_MEDIACODEC_DECODER
 static int h264_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
 {
+    MediaCodecContext *s = avctx->priv_data;
     int i;
     int ret;
 
@@ -194,6 +200,8 @@ static int h264_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
         avctx->profile = ff_h264_get_profile(sps);
         avctx->level = sps->level_idc;
         set_color_from_vui(avctx, &sps->vui);
+        s->bit_depth = FFMAX(sps->bit_depth_luma, sps->bit_depth_chroma);
+        s->chroma_format_idc = sps->chroma_format_idc;
 
         if ((ret = h2645_ps_to_nalu(sps->data, sps->data_size, &data, &data_size)) < 0) {
             goto done;
@@ -224,6 +232,7 @@ done:
 #if CONFIG_HEVC_MEDIACODEC_DECODER
 static int hevc_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
 {
+    MediaCodecContext *s = avctx->priv_data;
     int i;
     int ret;
 
@@ -280,6 +289,8 @@ static int hevc_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
         avctx->profile = sps->ptl.general_ptl.profile_idc;
         avctx->level   = sps->ptl.general_ptl.level_idc;
         set_color_from_vui(avctx, &sps->vui.common);
+        s->bit_depth = FFMAX(sps->bit_depth, sps->bit_depth_chroma);
+        s->chroma_format_idc = sps->chroma_format_idc;
 
         if ((ret = h2645_ps_to_nalu(vps->data, vps->data_size, &vps_data, &vps_data_size)) < 0 ||
             (ret = h2645_ps_to_nalu(sps->data, sps->data_size, &sps_data, &sps_data_size)) < 0 ||
@@ -359,6 +370,62 @@ static int mediacodec_color_standard_hint(AVCodecContext *avctx)
            standard : COLOR_STANDARD_UNSPECIFIED;
 }
 
+/* Find out the bit depth and chroma format of the stream and export the depth as
+ * bits_per_raw_sample. Everything that depends on the depth has to use that:
+ * MediaCodec does not report it, and a codec that is set up for the wrong depth
+ * returns success and produces nothing. */
+static int mediacodec_check_sample_format(AVCodecContext *avctx)
+{
+    static const char *const chroma_names[] = { "4:0:0", "4:2:0", "4:2:2", "4:4:4" };
+    MediaCodecContext *s = avctx->priv_data;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(avctx->pix_fmt);
+    int unsupported;
+
+    /* The first 4 bytes of the av1C box */
+    if (avctx->codec_id == AV_CODEC_ID_AV1 && avctx->extradata_size >= 4 &&
+        avctx->extradata[0] == 0x81) {
+        const int flags = avctx->extradata[2];
+        s->bit_depth = !(flags & 0x40) ? 8 : flags & 0x20 ? 12 : 10;
+        s->chroma_format_idc = flags & 0x10 ? 0 : !(flags & 0x08) ? 3 : flags & 0x04 ? 1 : 2;
+    }
+
+    /* What the caller knows, with libavformat from decoding a few frames */
+    if (!s->bit_depth && desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+        s->bit_depth = desc->comp[0].depth;
+        s->chroma_format_idc = desc->nb_components < 3 ? 0 :
+                               !desc->log2_chroma_w    ? 3 :
+                               desc->log2_chroma_h     ? 1 : 2;
+    }
+
+    /* Profiles 2 and 3 allow 12 bits too, but 10 are far more common */
+    if (!s->bit_depth && avctx->codec_id == AV_CODEC_ID_VP9 &&
+        avctx->profile != AV_PROFILE_UNKNOWN)
+        s->bit_depth = avctx->profile >= AV_PROFILE_VP9_2 ? 10 : 8;
+
+    if (!s->bit_depth) {
+        av_log(avctx, AV_LOG_VERBOSE, "The bit depth of the stream is unknown\n");
+        return 0;
+    }
+
+    avctx->bits_per_raw_sample = s->bit_depth;
+    av_log(avctx, AV_LOG_VERBOSE, "The stream has %d bits per sample, %s\n", s->bit_depth,
+           s->chroma_format_idc < 0 ? "unknown chroma format" : chroma_names[s->chroma_format_idc]);
+
+    unsupported = s->bit_depth > 10 || s->chroma_format_idc > 1 ||
+                  (avctx->codec_id == AV_CODEC_ID_H264 && s->bit_depth > 8);
+    if (unsupported) {
+        av_log(avctx, s->codec_name ? AV_LOG_WARNING : AV_LOG_ERROR,
+               "MediaCodec decoders do not support %d-bit %s %s, use FFmpeg's own decoder%s\n",
+               s->bit_depth, s->chroma_format_idc < 0 ? "" : chroma_names[s->chroma_format_idc],
+               avcodec_get_name(avctx->codec_id),
+               s->codec_name ? "" : " (or name a codec that does with -codec_name)");
+        if (!s->codec_name)
+            return AVERROR(ENOSYS);
+    }
+
+    return 0;
+}
+
 static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
 {
     int ret;
@@ -368,6 +435,9 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
 
     FFAMediaFormat *format = NULL;
     MediaCodecContext *s = avctx->priv_data;
+
+    s->bit_depth = 0;
+    s->chroma_format_idc = -1;
 
     if (s->use_ndk_codec < 0)
         s->use_ndk_codec = !av_jni_get_java_vm(avctx);
@@ -486,6 +556,10 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
     ff_AMediaFormat_setString(format, "mime", codec_mime);
 
     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+        ret = mediacodec_check_sample_format(avctx);
+        if (ret < 0)
+            goto done;
+
         ff_AMediaFormat_setInt32(format, "width", avctx->width);
         ff_AMediaFormat_setInt32(format, "height", avctx->height);
 
