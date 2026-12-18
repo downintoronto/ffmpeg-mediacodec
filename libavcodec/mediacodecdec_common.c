@@ -92,6 +92,8 @@
 #define OUTPUT_DEQUEUE_BLOCK_TIMEOUT_US 1000000
 /* Number of blocking timeouts in a row after which a draining codec is given up */
 #define DRAIN_MAX_TIMEOUTS 10
+/* The same for a codec that neither takes input nor returns output, 10 seconds */
+#define IDLE_MAX_TIMEOUTS (10 * 1000000 / OUTPUT_DEQUEUE_TIMEOUT_US)
 
 enum {
     ENCODING_PCM_16BIT        = 0x00000002,
@@ -265,19 +267,71 @@ typedef struct MediaCodecDecOutput {
     FFAMediaFormat *format;
 } MediaCodecDecOutput;
 
+/* A packet that may have to be decoded again */
+typedef struct KeptPacket {
+    AVBufferRef *buf;
+    const uint8_t *data;
+    size_t size;
+    int64_t pts;
+    uint32_t flags;
+    bool key;
+} KeptPacket;
+
+/* Zero-copy. A decoder renders into a window, and the window of an encoder only
+ * exists after the encoder was opened, usually with the first decoded frame. So
+ * the decoder starts with a placeholder, and moves to the real window when a
+ * consumer attaches it. That needs some care:
+ *
+ * - Pictures that are on their way while the window changes are lost. No call
+ *   reports that, rendering them has no effect. So flush the codec before, and
+ *   decode everything again after it, from packets that are kept until then.
+ * - The caller may hold frames already. Their buffers are gone after the flush,
+ *   so each gets the buffer of the same picture from the second time, which is
+ *   recognized by its timestamp. Pictures of frames that no longer exist are
+ *   dropped. All others are new.
+ * - The consumer attaches its window on its own thread, and the decoder may even
+ *   be closed by then, after a very short stream. So the packets are sent again
+ *   by whoever waits for the codec, be it the decoder or the consumer.
+ *
+ * MediaCodec runs the callbacks on the thread that also carries out our calls. So
+ * never call the codec from a callback, nor with the mutex locked that the
+ * callbacks need, or both sides wait for each other. */
 typedef struct MediaCodecDecQueue {
     AVMutex mutex;
     AVCond cond;
     AVFifo *input;      ///< int32_t
     AVFifo *output;     ///< MediaCodecDecOutput
     bool failed;
+
+    /* The rest is for zero-copy */
+    bool zero_copy;
+    /* Held while a packet is sent, and during the switch. Locked before mutex. */
+    AVMutex switch_lock;
+    bool attached;
+    int serial;                 ///< of the buffer indexes, changes with every flush
+    AVFifo *kept;               ///< KeptPacket, until a window is attached
+    bool refeed;                ///< input buffers are for the kept packets first
+    AVFifo *unused;             ///< int32_t, output buffers of frames that are gone
+    bool match;                 ///< output up to last_pts is there for the second time
+    bool unordered;             ///< timestamps are missing or not increasing
+    bool eos;                   ///< the end came along with a picture of an old frame
+    int64_t last_pts;           ///< of the last picture that left the queue
+    MediaCodecBuffer **waiting; ///< frames in use until a window is attached
+    int nb_waiting;
+    unsigned waiting_size;
+    /* The picture that left the queue last, until it becomes a frame */
+    bool popped;
+    int64_t popped_pts;
+    ssize_t popped_index;
 } MediaCodecDecQueue;
 
-/* Special indexes of dequeueOutputBuffer(), the same in Java and in the NDK */
+/* Special indexes of dequeueOutputBuffer(), the same in Java and in the NDK,
+ * and our own below */
 enum {
     INFO_TRY_AGAIN_LATER       = -1,
     INFO_OUTPUT_FORMAT_CHANGED = -2,
     INFO_CODEC_FAILED          = -10000,
+    INFO_END_OF_STREAM         = -10001,
 };
 
 static void queue_put(MediaCodecDecQueue *q, AVFifo *fifo, const void *event)
@@ -285,7 +339,15 @@ static void queue_put(MediaCodecDecQueue *q, AVFifo *fifo, const void *event)
     ff_mutex_lock(&q->mutex);
     if (av_fifo_write(fifo, event, 1) < 0)
         q->failed = true;
-    ff_cond_signal(&q->cond);
+    ff_cond_broadcast(&q->cond);
+    ff_mutex_unlock(&q->mutex);
+}
+
+static void queue_fail(MediaCodecDecQueue *q)
+{
+    ff_mutex_lock(&q->mutex);
+    q->failed = true;
+    ff_cond_broadcast(&q->cond);
     ff_mutex_unlock(&q->mutex);
 }
 
@@ -295,11 +357,53 @@ static void queue_on_input(FFAMediaCodec *codec, void *userdata, int32_t index)
     queue_put(q, q->input, &index);
 }
 
+/* Find the frame that a picture belongs to after the switch, with the mutex
+ * locked. Returns false if the picture is a new one. */
+static bool queue_match_output(MediaCodecDecQueue *q, int32_t index,
+                               const FFAMediaCodecBufferInfo *info)
+{
+    if (!q->match || !info->size)
+        return false;
+    if (info->presentationTimeUs > q->last_pts) {
+        q->match = false;
+        return false;
+    }
+
+    if (q->popped && q->popped_index < 0 && q->popped_pts == info->presentationTimeUs) {
+        q->popped_index = index;
+        return true;
+    }
+    for (int i = 0; i < q->nb_waiting; i++) {
+        MediaCodecBuffer *buffer = q->waiting[i];
+        if (buffer->index < 0 && buffer->pts == info->presentationTimeUs) {
+            buffer->index = index;
+            q->waiting[i] = q->waiting[--q->nb_waiting];
+            return true;
+        }
+    }
+
+    if (av_fifo_write(q->unused, &index, 1) < 0)
+        q->failed = true;
+    return true;
+}
+
 static void queue_on_output(FFAMediaCodec *codec, void *userdata, int32_t index,
                             FFAMediaCodecBufferInfo *info)
 {
     MediaCodecDecQueue *q = userdata;
-    queue_put(q, q->output, &(MediaCodecDecOutput){ .index = index, .info = *info });
+    bool matched;
+
+    ff_mutex_lock(&q->mutex);
+    matched = queue_match_output(q, index, info);
+    if (matched) {
+        if (info->flags & ff_AMediaCodec_getBufferFlagEndOfStream(codec))
+            q->eos = true;
+        ff_cond_broadcast(&q->cond);
+    }
+    ff_mutex_unlock(&q->mutex);
+
+    if (!matched)
+        queue_put(q, q->output, &(MediaCodecDecOutput){ .index = index, .info = *info });
 }
 
 static void queue_on_format(FFAMediaCodec *codec, void *userdata, FFAMediaFormat *format)
@@ -313,21 +417,103 @@ static void queue_on_error(FFAMediaCodec *codec, void *userdata, int error, cons
     MediaCodecDecQueue *q = userdata;
 
     av_log(codec, AV_LOG_ERROR, "Codec error: %s, %s\n", av_err2str(error), detail);
+    queue_fail(q);
+}
+
+static void kept_drop(MediaCodecDecQueue *q, size_t nb)
+{
+    KeptPacket pkt;
+
+    while (nb-- > 0 && av_fifo_read(q->kept, &pkt, 1) >= 0)
+        av_buffer_unref(&pkt.buf);
+}
+
+/* Drop the kept packets that nothing depends on any more: those before the last
+ * keyframe that still comes before all pictures that are in use or yet to come.
+ * Pictures after a keyframe, in the order of display, can be decoded from it. */
+static void kept_prune(MediaCodecDecQueue *q)
+{
+    int64_t needed = q->last_pts;
+    size_t start = 0;
+    KeptPacket pkt;
+
+    if (q->last_pts == INT64_MIN)
+        return;
+    for (int i = 0; i < q->nb_waiting; i++)
+        needed = FFMIN(needed, q->waiting[i]->pts);
+
+    for (size_t i = 0; av_fifo_peek(q->kept, &pkt, 1, i) >= 0; i++)
+        if (pkt.key && pkt.pts <= needed)
+            start = i;
+    kept_drop(q, start);
+}
+
+/* Not every keyframe of H.264 is an IDR picture, and a decoder may not be able to
+ * start with the others. */
+static bool is_start_picture(AVCodecContext *avctx, const AVPacket *pkt)
+{
+    if (!(pkt->flags & AV_PKT_FLAG_KEY))
+        return false;
+    if (avctx->codec_id != AV_CODEC_ID_H264)
+        return true;
+
+    for (int i = 0; i + 3 < pkt->size; i++)
+        if (!pkt->data[i] && !pkt->data[i + 1] && pkt->data[i + 2] == 1) {
+            const int type = pkt->data[i + 3] & 0x1f;
+            if (type == 1 || type == 5)
+                return type == 5;
+        }
+
+    return false;
+}
+
+static int keep_packet(MediaCodecDecQueue *q, const AVPacket *pkt, const uint8_t *data,
+                       size_t size, int64_t pts, uint32_t flags, bool key)
+{
+    KeptPacket kept = { .data = data, .size = size, .pts = pts, .flags = flags, .key = key };
+    int ret;
+
+    if (size) {
+        kept.buf = pkt->buf ? av_buffer_ref(pkt->buf) : av_buffer_alloc(size);
+        if (!kept.buf)
+            return AVERROR(ENOMEM);
+        if (!pkt->buf) {
+            memcpy(kept.buf->data, data, size);
+            kept.data = kept.buf->data;
+        }
+    }
 
     ff_mutex_lock(&q->mutex);
-    q->failed = true;
-    ff_cond_signal(&q->cond);
+    ret = av_fifo_write(q->kept, &kept, 1);
+    if (ret >= 0)
+        kept_prune(q);
     ff_mutex_unlock(&q->mutex);
+    if (ret < 0)
+        av_buffer_unref(&kept.buf);
+
+    return ret;
+}
+
+static void waiting_remove(MediaCodecDecQueue *q, const MediaCodecBuffer *buffer)
+{
+    for (int i = 0; i < q->nb_waiting; i++)
+        if (q->waiting[i] == buffer) {
+            q->waiting[i] = q->waiting[--q->nb_waiting];
+            return;
+        }
 }
 
 /* Forget all buffers, which a flush takes back. The last format still applies
- * to what comes after it, and the codec does not announce it again. */
+ * to what comes after it, and the codec does not announce it again.
+ * To be called with the mutex locked. */
 static void queue_reset(MediaCodecDecQueue *q)
 {
     MediaCodecDecOutput output, last = { 0 };
 
-    ff_mutex_lock(&q->mutex);
+    q->serial++;
+    q->eos = false;
     av_fifo_reset2(q->input);
+    av_fifo_reset2(q->unused);
     while (av_fifo_read(q->output, &output, 1) >= 0) {
         if (!output.format)
             continue;
@@ -337,7 +523,6 @@ static void queue_reset(MediaCodecDecQueue *q)
     }
     if (last.format)
         av_fifo_write(q->output, &last, 1);
-    ff_mutex_unlock(&q->mutex);
 }
 
 static void queue_free(MediaCodecDecQueue **pq)
@@ -351,9 +536,15 @@ static void queue_free(MediaCodecDecQueue **pq)
     while (q->output && av_fifo_read(q->output, &output, 1) >= 0)
         if (output.format)
             ff_AMediaFormat_delete(output.format);
+    if (q->kept)
+        kept_drop(q, SIZE_MAX);
     av_fifo_freep2(&q->input);
     av_fifo_freep2(&q->output);
+    av_fifo_freep2(&q->kept);
+    av_fifo_freep2(&q->unused);
+    av_freep(&q->waiting);
     ff_cond_destroy(&q->cond);
+    ff_mutex_destroy(&q->switch_lock);
     ff_mutex_destroy(&q->mutex);
     av_freep(pq);
 }
@@ -373,11 +564,16 @@ static int queue_init(MediaCodecDecContext *s)
         return AVERROR(ENOMEM);
 
     ff_mutex_init(&q->mutex, NULL);
+    ff_mutex_init(&q->switch_lock, NULL);
     ff_cond_init(&q->cond, NULL);
     q->input  = av_fifo_alloc2(16, sizeof(int32_t), AV_FIFO_FLAG_AUTO_GROW);
     q->output = av_fifo_alloc2(16, sizeof(MediaCodecDecOutput), AV_FIFO_FLAG_AUTO_GROW);
+    q->kept   = av_fifo_alloc2(32, sizeof(KeptPacket), AV_FIFO_FLAG_AUTO_GROW);
+    q->unused = av_fifo_alloc2(16, sizeof(int32_t), AV_FIFO_FLAG_AUTO_GROW);
+    q->zero_copy = s->zero_copy;
+    q->last_pts  = INT64_MIN;
 
-    ret = q->input && q->output ?
+    ret = q->input && q->output && q->kept && q->unused ?
           ff_AMediaCodec_setAsyncNotifyCallback(s->codec, &callbacks, q) : AVERROR(ENOMEM);
     if (ret < 0)
         queue_free(&q);
@@ -398,23 +594,83 @@ static void queue_wait(MediaCodecDecQueue *q, bool input, bool output, int64_t t
             break;
 }
 
-ssize_t ff_mediacodec_dec_dequeue_input(MediaCodecDecContext *s, int64_t timeout_us)
+/* What is left to do after the switch: send the kept packets again, and give back
+ * the pictures of frames that are gone. To be called with switch_lock locked. */
+static void queue_work(MediaCodecDecContext *s)
+{
+    MediaCodecDecQueue *q = s->queue;
+
+    while (1) {
+        KeptPacket pkt;
+        uint8_t *data;
+        size_t size = 0;
+        int32_t index = 0;
+        bool unused, refeed = false;
+        int ret = AVERROR_EXTERNAL;
+
+        ff_mutex_lock(&q->mutex);
+        unused = av_fifo_read(q->unused, &index, 1) >= 0;
+        if (!unused && q->refeed && !q->failed && av_fifo_can_read(q->input)) {
+            refeed = av_fifo_read(q->kept, &pkt, 1) >= 0;
+            if (refeed)
+                av_fifo_read(q->input, &index, 1);
+        }
+        if (!av_fifo_can_read(q->kept))
+            q->refeed = false;
+        ff_mutex_unlock(&q->mutex);
+
+        if (unused) {
+            ff_AMediaCodec_releaseOutputBuffer(s->codec, index, 0);
+            continue;
+        }
+        if (!refeed)
+            return;
+
+        data = ff_AMediaCodec_getInputBuffer(s->codec, index, &size);
+        if (data && size >= pkt.size) {
+            if (pkt.size)
+                memcpy(data, pkt.data, pkt.size);
+            ret = ff_AMediaCodec_queueInputBuffer(s->codec, index, 0, pkt.size, pkt.pts, pkt.flags);
+        }
+        av_buffer_unref(&pkt.buf);
+        if (ret < 0) {
+            av_log(NULL, AV_LOG_ERROR, "Failed to send a packet to %s again\n", s->codec_name);
+            queue_fail(q);
+            return;
+        }
+    }
+}
+
+static ssize_t queue_take_input(MediaCodecDecContext *s, int64_t timeout_us)
 {
     MediaCodecDecQueue *q = s->queue;
     int32_t index = INFO_TRY_AGAIN_LATER;
 
-    if (!q)
-        return ff_AMediaCodec_dequeueInputBuffer(s->codec, timeout_us);
-
     ff_mutex_lock(&q->mutex);
-    queue_wait(q, true, false, timeout_us);
+    if (!q->refeed)
+        queue_wait(q, true, false, timeout_us);
     if (q->failed)
         index = INFO_CODEC_FAILED;
-    else
-        av_fifo_read(q->input, &index, 1);
+    else if (!q->refeed && av_fifo_read(q->input, &index, 1) >= 0)
+        s->idle_timeouts = 0;
+    s->input_serial = q->serial;
     ff_mutex_unlock(&q->mutex);
 
     return index;
+}
+
+ssize_t ff_mediacodec_dec_dequeue_input(MediaCodecDecContext *s, int64_t timeout_us)
+{
+    if (!s->queue)
+        return ff_AMediaCodec_dequeueInputBuffer(s->codec, timeout_us);
+
+    if (s->zero_copy) {
+        ff_mutex_lock(&s->queue->switch_lock);
+        queue_work(s);
+        ff_mutex_unlock(&s->queue->switch_lock);
+    }
+
+    return queue_take_input(s, timeout_us);
 }
 
 /* Like dequeueOutputBuffer(). Sets format along with INFO_OUTPUT_FORMAT_CHANGED. */
@@ -432,11 +688,35 @@ static ssize_t mediacodec_dec_dequeue_output(MediaCodecDecContext *s, FFAMediaCo
         return index;
     }
 
-    ff_mutex_lock(&q->mutex);
-    /* Do not keep the caller from sending more input, unless there is none */
-    queue_wait(q, !s->draining, true, timeout_us);
-    if (av_fifo_read(q->output, &output, 1) < 0 && q->failed)
-        output.index = INFO_CODEC_FAILED;
+    while (1) {
+        if (q->zero_copy) {
+            ff_mutex_lock(&q->switch_lock);
+            queue_work(s);
+            ff_mutex_unlock(&q->switch_lock);
+        }
+        ff_mutex_lock(&q->mutex);
+        /* Do not keep the caller from sending more input, unless there is none */
+        queue_wait(q, !s->draining || q->refeed, true, timeout_us);
+        if (!q->refeed || q->failed || !av_fifo_can_read(q->input) || av_fifo_can_read(q->output))
+            break;
+        ff_mutex_unlock(&q->mutex);
+    }
+    if (av_fifo_read(q->output, &output, 1) < 0) {
+        if (q->failed) {
+            output.index = INFO_CODEC_FAILED;
+        } else if (q->eos) {
+            output.index = INFO_END_OF_STREAM;
+            q->eos = false;
+        }
+    } else if (q->zero_copy && !output.format && output.info.size) {
+        const int64_t pts = output.info.presentationTimeUs;
+
+        q->unordered   |= pts <= q->last_pts;
+        q->last_pts     = FFMAX(q->last_pts, pts);
+        q->popped       = true;
+        q->popped_pts   = pts;
+        q->popped_index = output.index;
+    }
     ff_mutex_unlock(&q->mutex);
 
     if (output.format) {
@@ -485,9 +765,25 @@ static void mediacodec_buffer_release(void *opaque, uint8_t *data)
 {
     AVMediaCodecBuffer *buffer = opaque;
     MediaCodecDecContext *ctx = buffer->ctx;
+    MediaCodecDecQueue *q = ctx->queue;
     int released = atomic_load(&buffer->released);
 
-    if (!released && (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial))) {
+    if (ctx->zero_copy) {
+        ssize_t index;
+
+        /* Locked, so that the index cannot become invalid in between */
+        ff_mutex_lock(&q->switch_lock);
+        ff_mutex_lock(&q->mutex);
+        waiting_remove(q, buffer);
+        index = buffer->index;
+        ff_mutex_unlock(&q->mutex);
+        if (!released && buffer->serial == atomic_load(&ctx->serial)) {
+            if (index >= 0)
+                ff_AMediaCodec_releaseOutputBuffer(ctx->codec, index, 0);
+            atomic_fetch_sub(&ctx->hw_buffer_count, 1);
+        }
+        ff_mutex_unlock(&q->switch_lock);
+    } else if (!released && (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial))) {
         atomic_fetch_sub(&ctx->hw_buffer_count, 1);
         av_log(NULL, AV_LOG_DEBUG,
                "Releasing output buffer %zd (%p) ts=%"PRId64" on free() [%d pending]\n",
@@ -497,6 +793,178 @@ static void mediacodec_buffer_release(void *opaque, uint8_t *data)
 
     ff_mediacodec_dec_unref(ctx);
     av_freep(&buffer);
+}
+
+static int zero_copy_attach(AVHWFramesContext *frames, void *native_window)
+{
+    MediaCodecDecContext *s = frames->user_opaque;
+    MediaCodecDecQueue *q = s->queue;
+    int ret = 0;
+
+    if (!native_window)
+        return AVERROR(EINVAL);
+
+    ff_mutex_lock(&q->switch_lock);
+
+    ff_mutex_lock(&q->mutex);
+    if (q->attached) {
+        ret = AVERROR(EBUSY);
+    } else if (q->unordered) {
+        av_log(frames, AV_LOG_ERROR, "Zero-copy needs increasing timestamps\n");
+        ret = AVERROR(ENOSYS);
+    }
+    ff_mutex_unlock(&q->mutex);
+    if (ret < 0)
+        goto end;
+
+    ret = ff_AMediaCodec_flush(s->codec);
+    if (ret >= 0) {
+        ff_mutex_lock(&q->mutex);
+        queue_reset(q);
+        kept_prune(q);
+        for (int i = 0; i < q->nb_waiting; i++)
+            q->waiting[i]->index = -1;
+        q->popped_index = -1;
+        q->match    = q->last_pts != INT64_MIN;
+        q->refeed   = av_fifo_can_read(q->kept) > 0;
+        q->attached = true;
+        av_log(frames, AV_LOG_VERBOSE, "Moving to the window of the consumer, with %d frame(s) "
+               "in use and %zu packet(s) to decode again\n", q->nb_waiting, av_fifo_can_read(q->kept));
+        ff_mutex_unlock(&q->mutex);
+
+        ret = ff_AMediaCodec_setOutputSurface(s->codec, native_window);
+    }
+    if (ret >= 0)
+        ret = ff_AMediaCodec_start(s->codec);
+    if (ret < 0) {
+        av_log(frames, AV_LOG_ERROR, "Cannot render into the window of the consumer\n");
+        queue_fail(q);
+        ret = AVERROR_EXTERNAL;
+        goto end;
+    }
+    ff_mediacodec_surface_replace(s->surface, native_window);
+
+end:
+    ff_mutex_unlock(&q->switch_lock);
+    return ret;
+}
+
+static int zero_copy_render(AVHWFramesContext *frames, const AVFrame *frame, int64_t timestamp)
+{
+    MediaCodecBuffer *buffer = (MediaCodecBuffer *)frame->data[3];
+    MediaCodecDecContext *s = buffer->ctx;
+    MediaCodecDecQueue *q = s->queue;
+    ssize_t index;
+    int ret;
+
+    if (atomic_fetch_add(&buffer->released, 1))
+        return AVERROR(EEXIST);
+    if (buffer->serial != atomic_load(&s->serial))
+        return AVERROR(ENOENT);
+
+    /* Wait for the picture if it is being decoded again, for up to 10 seconds */
+    for (int timeouts = 0; ; ) {
+        const int64_t end = av_gettime() + 100000;
+        const struct timespec ts = { .tv_sec = end / 1000000, .tv_nsec = end % 1000000 * 1000 };
+
+        ff_mutex_lock(&q->switch_lock);
+        queue_work(s);
+        ff_mutex_unlock(&q->switch_lock);
+
+        ff_mutex_lock(&q->mutex);
+        if (buffer->index >= 0 || !q->attached || q->failed || timeouts >= 100)
+            break;
+        if (!(q->refeed && av_fifo_can_read(q->input)) && !av_fifo_can_read(q->unused) &&
+            ff_cond_timedwait(&q->cond, &q->mutex, &ts))
+            timeouts++;
+        ff_mutex_unlock(&q->mutex);
+    }
+    index = q->attached ? buffer->index : -1;
+    waiting_remove(q, buffer);
+    ff_mutex_unlock(&q->mutex);
+
+    if (index >= 0) {
+        ret = ff_AMediaCodec_releaseOutputBufferAtTime(s->codec, index, timestamp);
+    } else {
+        av_log(frames, AV_LOG_ERROR, "The decoder did not deliver the picture at %"PRId64" us\n",
+               buffer->pts);
+        ret = AVERROR_EXTERNAL;
+    }
+    /* Not before the picture is rendered: without frames in use, the decoder
+     * stops the codec when it is closed, which happens on another thread. */
+    atomic_fetch_sub(&s->hw_buffer_count, 1);
+
+    return ret;
+}
+
+static void zero_copy_uninit_frames_ctx(AVHWFramesContext *frames)
+{
+    ff_mediacodec_dec_unref(frames->user_opaque);
+}
+
+/* The frames context refers to the decoder's shared context, so do not store it
+ * in there, or neither would ever be freed. */
+static int zero_copy_init_frames_ctx(AVCodecContext *avctx, MediaCodecDecContext *s)
+{
+    AVBufferRef *device = NULL, *ref;
+    AVHWFramesContext *frames = avctx->hw_frames_ctx ?
+                                (AVHWFramesContext *)avctx->hw_frames_ctx->data : NULL;
+    AVMediaCodecFramesContext *hwctx;
+    int ret;
+
+    if (frames && frames->width == avctx->width && frames->height == avctx->height)
+        return 0;
+
+    ret = av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_MEDIACODEC, NULL, NULL, 0);
+    if (ret < 0)
+        return ret;
+    ref = av_hwframe_ctx_alloc(device);
+    av_buffer_unref(&device);
+    if (!ref)
+        return AVERROR(ENOMEM);
+
+    ff_mediacodec_dec_ref(s);
+    frames = (AVHWFramesContext *)ref->data;
+    frames->free        = zero_copy_uninit_frames_ctx;
+    frames->user_opaque = s;
+    frames->format      = AV_PIX_FMT_MEDIACODEC;
+    frames->sw_format   = avctx->bits_per_raw_sample > 8 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
+    frames->width       = avctx->width;
+    frames->height      = avctx->height;
+    hwctx = frames->hwctx;
+    hwctx->attach = zero_copy_attach;
+    hwctx->render = zero_copy_render;
+
+    ret = av_hwframe_ctx_init(ref);
+    if (ret < 0) {
+        av_buffer_unref(&ref);
+        return ret;
+    }
+    av_buffer_unref(&avctx->hw_frames_ctx);
+    avctx->hw_frames_ctx = ref;
+
+    return 0;
+}
+
+/* Give the frame the picture that left the queue last. The window may have been
+ * attached since then, so its buffer is not necessarily the one from back then. */
+static int zero_copy_register(MediaCodecDecQueue *q, MediaCodecBuffer *buffer)
+{
+    MediaCodecBuffer **waiting;
+
+    ff_mutex_lock(&q->mutex);
+    buffer->index = q->popped_index;
+    q->popped = false;
+    waiting = av_fast_realloc(q->waiting, &q->waiting_size,
+                              (q->nb_waiting + 1) * sizeof(*waiting));
+    if (waiting) {
+        q->waiting = waiting;
+        if (!q->attached || buffer->index < 0)
+            waiting[q->nb_waiting++] = buffer;
+    }
+    ff_mutex_unlock(&q->mutex);
+
+    return waiting ? 0 : AVERROR(ENOMEM);
 }
 
 static int mediacodec_wrap_hw_buffer(AVCodecContext *avctx,
@@ -510,6 +978,18 @@ static int mediacodec_wrap_hw_buffer(AVCodecContext *avctx,
     AVMediaCodecBuffer *buffer = NULL;
 
     frame->buf[0] = NULL;
+    if (s->zero_copy) {
+        ret = zero_copy_init_frames_ctx(avctx, s);
+        if (ret >= 0)
+            ret = ff_decode_frame_props(avctx, frame);
+        if (ret < 0)
+            goto fail;
+        frame->hw_frames_ctx = av_buffer_ref(avctx->hw_frames_ctx);
+        if (!frame->hw_frames_ctx) {
+            ret = AVERROR(ENOMEM);
+            goto fail;
+        }
+    }
     frame->width = avctx->width;
     frame->height = avctx->height;
     frame->format = avctx->pix_fmt;
@@ -558,6 +1038,13 @@ static int mediacodec_wrap_hw_buffer(AVCodecContext *avctx,
     frame->data[3] = (uint8_t *)buffer;
 
     atomic_fetch_add(&s->hw_buffer_count, 1);
+    if (s->zero_copy) {
+        ret = zero_copy_register(s->queue, buffer);
+        if (ret < 0) {
+            av_frame_unref(frame);
+            return ret;
+        }
+    }
     av_log(avctx, AV_LOG_DEBUG,
             "Wrapping output buffer %zd (%p) ts=%"PRId64" [%d pending]\n",
             buffer->index, buffer, buffer->pts, atomic_load(&s->hw_buffer_count));
@@ -962,7 +1449,19 @@ static int mediacodec_dec_parse_format(AVCodecContext *avctx, MediaCodecDecConte
 static int mediacodec_dec_flush_codec(AVCodecContext *avctx, MediaCodecDecContext *s)
 {
     FFAMediaCodec *codec = s->codec;
+    MediaCodecDecQueue *q = s->queue;
     int status;
+
+    if (s->zero_copy) {
+        /* A flush takes the pictures of all frames that are in use. Wait until
+         * they are rendered, which other threads take care of in ffmpeg. */
+        for (int i = 0; i < 2000 && atomic_load(&s->hw_buffer_count) > 0; i++)
+            av_usleep(5000);
+        if (atomic_load(&s->hw_buffer_count) > 0)
+            av_log(avctx, AV_LOG_WARNING, "Flushing with %d frame(s) in use, which cannot "
+                   "be rendered any more\n", atomic_load(&s->hw_buffer_count));
+        ff_mutex_lock(&q->switch_lock);
+    }
 
     s->output_buffer_count = 0;
 
@@ -974,22 +1473,28 @@ static int mediacodec_dec_flush_codec(AVCodecContext *avctx, MediaCodecDecContex
     s->current_input_buffer = -1;
 
     status = ff_AMediaCodec_flush(codec);
-    if (status < 0) {
+    if (status < 0)
         av_log(avctx, AV_LOG_ERROR, "Failed to flush codec\n");
-        return AVERROR_EXTERNAL;
-    }
 
-    if (s->queue) {
+    if (q && status >= 0) {
+        ff_mutex_lock(&q->mutex);
+        queue_reset(q);
+        kept_drop(q, SIZE_MAX);
+        q->refeed = q->match = q->popped = q->unordered = false;
+        q->last_pts   = INT64_MIN;
+        q->nb_waiting = 0;
+        ff_mutex_unlock(&q->mutex);
+
         /* In asynchronous mode the codec stays idle until it is started again */
-        queue_reset(s->queue);
         status = ff_AMediaCodec_start(codec);
-        if (status < 0) {
+        if (status < 0)
             av_log(avctx, AV_LOG_ERROR, "Failed to resume codec after flushing\n");
-            return AVERROR_EXTERNAL;
-        }
     }
 
-    return 0;
+    if (s->zero_copy)
+        ff_mutex_unlock(&q->switch_lock);
+
+    return status < 0 ? AVERROR_EXTERNAL : 0;
 }
 
 static int mediacodec_dec_get_video_codec(AVCodecContext *avctx, MediaCodecDecContext *s,
@@ -1022,6 +1527,18 @@ static int mediacodec_dec_get_video_codec(AVCodecContext *avctx, MediaCodecDecCo
             s->surface = ff_mediacodec_surface_ref(user_ctx->surface, NULL, avctx);
             av_log(avctx, AV_LOG_INFO, "Using surface %p\n", s->surface);
         }
+    }
+
+    if (s->surface) {
+        s->zero_copy = false;   // the caller has chosen a window
+    } else if (s->zero_copy) {
+        if (!s->use_ndk_codec) {
+            av_log(avctx, AV_LOG_ERROR, "Zero-copy needs the NDK backend\n");
+            return AVERROR(ENOSYS);
+        }
+        s->surface = ff_mediacodec_surface_create_placeholder(avctx->width, avctx->height, avctx);
+        if (!s->surface)
+            return AVERROR_EXTERNAL;
     }
 
     profile = ff_AMediaCodecProfile_getProfileFromAVCodecContext(avctx);
@@ -1127,9 +1644,14 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
     else
         avctx->bits_per_raw_sample = 8;
 
-    if (s->async && s->use_ndk_codec && !s->surface &&
-        avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+    if (s->zero_copy || (s->async && s->use_ndk_codec && !s->surface &&
+                         avctx->codec_type == AVMEDIA_TYPE_VIDEO)) {
         ret = queue_init(s);
+        if (ret < 0 && s->zero_copy) {
+            av_log(avctx, AV_LOG_ERROR, "Zero-copy needs Android 9\n");
+            s->zero_copy = false;
+            goto fail;
+        }
         if (ret < 0)
             av_log(avctx, AV_LOG_VERBOSE, "No async mode (%s), polling the codec instead\n",
                    av_err2str(ret));
@@ -1182,9 +1704,11 @@ fail:
     return ret;
 }
 
-int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
-                           AVPacket *pkt, bool wait)
+static int mediacodec_dec_send_packet(AVCodecContext *avctx, MediaCodecDecContext *s,
+                                      AVPacket *pkt, bool wait)
 {
+    /* With zero-copy, keep what has to be sent again when a window is attached */
+    MediaCodecDecQueue *keep = s->zero_copy && !s->queue->attached ? s->queue : NULL;
     int offset = 0;
     int need_draining = 0;
     uint8_t *data;
@@ -1211,7 +1735,10 @@ int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
     while (offset < pkt->size || (need_draining && !s->draining)) {
         ssize_t index = s->current_input_buffer;
         if (index < 0) {
-            index = ff_mediacodec_dec_dequeue_input(s, input_dequeue_timeout_us);
+            if (s->zero_copy)
+                queue_work(s);
+            index = s->queue ? queue_take_input(s, input_dequeue_timeout_us) :
+                               ff_AMediaCodec_dequeueInputBuffer(codec, input_dequeue_timeout_us);
             if (ff_AMediaCodec_infoTryAgainLater(codec, index)) {
                 av_log(avctx, AV_LOG_TRACE, "No input buffer available, try again later\n");
                 break;
@@ -1232,7 +1759,11 @@ int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
 
         pts = pkt->pts;
         if (pts == AV_NOPTS_VALUE) {
-            av_log(avctx, AV_LOG_WARNING, "Input packet is missing PTS\n");
+            if (pkt->size) {    // the end of the stream has none
+                av_log(avctx, AV_LOG_WARNING, "Input packet is missing PTS\n");
+                if (keep)
+                    keep->unordered = true;
+            }
             pts = 0;
         }
         if (pts && avctx->pkt_timebase.num && avctx->pkt_timebase.den) {
@@ -1254,18 +1785,24 @@ int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
                    "Queued empty EOS input buffer %zd with flags=%d\n", index, flags);
 
             s->draining = 1;
-            return 0;
+            return keep ? keep_packet(keep, pkt, NULL, 0, pts, flags, false) : 0;
         }
 
         size = FFMIN(pkt->size - offset, size);
         memcpy(data, pkt->data + offset, size);
-        offset += size;
 
         status = ff_AMediaCodec_queueInputBuffer(codec, index, 0, size, pts, 0);
         if (status < 0) {
             av_log(avctx, AV_LOG_ERROR, "Failed to queue input buffer (status = %d)\n", status);
             return AVERROR_EXTERNAL;
         }
+        if (keep) {
+            status = keep_packet(keep, pkt, pkt->data + offset, size, pts, 0,
+                                 !offset && is_start_picture(avctx, pkt));
+            if (status < 0)
+                return status;
+        }
+        offset += size;
 
         av_log(avctx, AV_LOG_TRACE,
                "Queued input buffer %zd size=%zd ts=%"PRIi64"\n", index, size, pts);
@@ -1274,6 +1811,26 @@ int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
     if (offset == 0)
         return AVERROR(EAGAIN);
     return offset;
+}
+
+int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
+                           AVPacket *pkt, bool wait)
+{
+    MediaCodecDecQueue *q = s->queue;
+    int ret;
+
+    if (!s->zero_copy)
+        return mediacodec_dec_send_packet(avctx, s, pkt, wait);
+
+    /* A window can be attached on another thread at any time, which makes all
+     * buffers invalid. Let that happen either before this packet or after it. */
+    ff_mutex_lock(&q->switch_lock);
+    if (s->input_serial != q->serial)
+        s->current_input_buffer = -1;
+    ret = mediacodec_dec_send_packet(avctx, s, pkt, wait);
+    ff_mutex_unlock(&q->switch_lock);
+
+    return ret;
 }
 
 static int mediacodec_dec_receive_output(AVCodecContext *avctx, MediaCodecDecContext *s,
@@ -1297,7 +1854,7 @@ static int mediacodec_dec_receive_output(AVCodecContext *avctx, MediaCodecDecCon
         /* If the codec is flushing or need to be flushed, block for a fair
          * amount of time to ensure we got a frame */
         output_dequeue_timeout_us = OUTPUT_DEQUEUE_BLOCK_TIMEOUT_US;
-    } else if (s->output_buffer_count == 0 || !wait) {
+    } else if ((s->output_buffer_count == 0 && !s->queue) || !wait) {
         /* If the codec hasn't produced any frames, do not block so we
          * can push data to it as fast as possible, and get the first
          * frame */
@@ -1305,7 +1862,9 @@ static int mediacodec_dec_receive_output(AVCodecContext *avctx, MediaCodecDecCon
     }
 
     index = mediacodec_dec_dequeue_output(s, &info, &new_format, output_dequeue_timeout_us);
-    if (index >= 0) {
+    if (index == INFO_END_OF_STREAM) {
+        s->eos = 1;
+    } else if (index >= 0) {
         av_log(avctx, AV_LOG_TRACE, "Got output buffer %zd"
                 " offset=%" PRIi32 " size=%" PRIi32 " ts=%" PRIi64
                 " flags=%" PRIu32 "\n", index, info.offset, info.size,
@@ -1423,8 +1982,21 @@ int ff_mediacodec_dec_receive(AVCodecContext *avctx, MediaCodecDecContext *s,
         bool timed_out = false;
 
         ret = mediacodec_dec_receive_output(avctx, s, frame, wait, &timed_out);
-        timeouts = timed_out ? timeouts + 1 : 0;
+        /* With zero-copy, the codec may just be waiting for the frames in use */
+        if (!timed_out || (s->zero_copy && atomic_load(&s->hw_buffer_count) > 0))
+            timeouts = s->idle_timeouts = 0;
+        else
+            timeouts++;
     } while (ret == AVERROR(EAGAIN) && s->draining && timeouts < DRAIN_MAX_TIMEOUTS);
+
+    /* The caller only waits for output if the codec does not take input either */
+    if (s->queue && ret == AVERROR(EAGAIN) && !s->draining && wait && timeouts &&
+        ++s->idle_timeouts > IDLE_MAX_TIMEOUTS) {
+        av_log(avctx, AV_LOG_ERROR, "%s has stopped working%s\n", s->codec_name,
+               s->zero_copy ? ", or whoever uses its frames has" : "");
+        s->draining = s->eos = 1;
+        return AVERROR_EXTERNAL;
+    }
 
     if (ret == AVERROR(EAGAIN) && s->draining) {
         av_log(avctx, AV_LOG_ERROR, "%s stopped producing output before the end "

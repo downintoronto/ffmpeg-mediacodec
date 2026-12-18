@@ -65,6 +65,7 @@ typedef struct MediaCodecContext {
     int use_ndk_codec;
     int async_mode;
     int p010;
+    int zero_copy;
     char *codec_name;
     // Ref. MediaFormat KEY_OPERATING_RATE
     int operating_rate;
@@ -594,6 +595,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
     s->ctx->requested_name = s->codec_name;
     s->ctx->async = s->async_mode;
     s->ctx->p010 = s->p010;
+    s->ctx->zero_copy = s->zero_copy > 0;
 
     if ((ret = ff_mediacodec_dec_init(avctx, s->ctx, codec_mime, format)) < 0) {
         s->ctx = NULL;
@@ -700,7 +702,12 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
         ret = ff_decode_get_packet(avctx, &s->buffered_pkt);
         if (ret == AVERROR_EOF) {
             AVPacket null_pkt = { 0 };
-            ret = ff_mediacodec_dec_send(avctx, s->ctx, &null_pkt, true);
+            /* Do not return EAGAIN from here on, there is no input left */
+            while ((ret = ff_mediacodec_dec_send(avctx, s->ctx, &null_pkt, true)) == AVERROR(EAGAIN)) {
+                ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, true);
+                if (ret != AVERROR(EAGAIN))
+                    return ret;
+            }
             if (ret < 0)
                 return ret;
             return ff_mediacodec_dec_receive(avctx, s->ctx, frame, true);
@@ -747,6 +754,9 @@ static const AVOption ff_mediacodec_vdec_options[] = {
                    OFFSET(async_mode), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
     { "p010", "Keep 10 bits when decoding to memory, by asking for P010",
               OFFSET(p010), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
+    { "zero_copy", "Pass the pictures to a MediaCodec encoder without copying them to memory",
+                   OFFSET(zero_copy), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 1, VD, .unit = "zero_copy" },
+    { "auto", "Currently the same as 0", 0, AV_OPT_TYPE_CONST, {.i64 = -1}, 0, 0, VD, .unit = "zero_copy" },
     { "codec_name", "Select codec by name",
                     OFFSET(codec_name), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",

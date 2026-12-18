@@ -85,6 +85,13 @@ typedef struct MediaCodecDecContext {
     /* Ask for asynchronous mode, used if queue is set after initializing */
     bool async;
     struct MediaCodecDecQueue *queue;
+
+    /* Output frames that an encoder can render into its own input window */
+    bool zero_copy;
+    /* Serial of the queue when current_input_buffer was obtained */
+    int input_serial;
+    /* Timeouts in a row with neither input accepted nor output produced */
+    int idle_timeouts;
 } MediaCodecDecContext;
 
 int ff_mediacodec_dec_init(AVCodecContext *avctx,
@@ -117,6 +124,8 @@ int ff_mediacodec_dec_is_flushing(AVCodecContext *avctx,
 typedef struct MediaCodecBuffer {
 
     MediaCodecDecContext *ctx;
+    /* With zero-copy this is protected by the mutex of the queue, and negative
+     * while the picture is being decoded again */
     ssize_t index;
     int64_t pts;
     atomic_int released;

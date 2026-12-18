@@ -28,9 +28,19 @@
 typedef struct FFANativeWindow {
     void *surface;
     void *native_window;
+    /* AImageReader that the window belongs to, if it is a placeholder */
+    void *image_reader;
+    void *libmedia;
 } FFANativeWindow;
 
 FFANativeWindow *ff_mediacodec_surface_ref(void *surface, void *native_window, void *log_ctx);
 int ff_mediacodec_surface_unref(FFANativeWindow *window, void *log_ctx);
+
+/* Create a window for a decoder that has to start before its real window exists.
+ * Nothing can be rendered into it. */
+FFANativeWindow *ff_mediacodec_surface_create_placeholder(int width, int height, void *log_ctx);
+
+/* Let window refer to another ANativeWindow instead of the current one. */
+void ff_mediacodec_surface_replace(FFANativeWindow *window, void *native_window);
 
 #endif /* AVCODEC_MEDIACODEC_SURFACE_H */

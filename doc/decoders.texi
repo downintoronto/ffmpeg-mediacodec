@@ -244,6 +244,19 @@ faster for 10-bit video. Enabled by default, needs Android 9.
 Output video with more than 8 bits per sample as @code{p010} when decoding to
 memory. Enabled by default. When disabled, the codec reduces it to 8 bits.
 
+@item zero_copy
+Output frames that a MediaCodec encoder can take without copying them to memory.
+Needs Android 9. Possible values:
+@table @samp
+@item auto
+Currently the same as 0. This is the default.
+@item 1
+Always output such frames. They can only go to a MediaCodec encoder, and each of
+them can be encoded once. Filters that need the pictures do not work.
+@item 0
+Decode to memory.
+@end table
+
 @item codec_name @var{string}
 Use the codec with this name, for example @code{c2.qti.hevc.decoder.low_latency}.
 By default the system chooses, which normally means the first hardware decoder.
