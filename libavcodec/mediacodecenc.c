@@ -212,8 +212,8 @@ static int mediacodec_init_bsf(AVCodecContext *avctx)
     MediaCodecEncContext *s = avctx->priv_data;
     const char *metadata_bsf = avctx->codec_id == AV_CODEC_ID_H264 ? "h264_metadata" :
                                avctx->codec_id == AV_CODEC_ID_HEVC ? "hevc_metadata" : NULL;
-    char opts[192] = {0};
-    char str[256] = {0};
+    char opts[256] = {0};
+    char str[320] = {0};
     int ret;
     int crop_right = s->width - avctx->width;
     int crop_bottom = s->height - avctx->height;
@@ -240,6 +240,15 @@ static int mediacodec_init_bsf(AVCodecContext *avctx)
             av_strlcatf(opts, sizeof(opts), "transfer_characteristics=%d:", AVCOL_TRC_UNSPECIFIED);
         if (avctx->colorspace == AVCOL_SPC_UNSPECIFIED)
             av_strlcatf(opts, sizeof(opts), "matrix_coefficients=%d:", AVCOL_SPC_UNSPECIFIED);
+    }
+
+    /* MediaCodec cannot be told the aspect ratio */
+    if (metadata_bsf && avctx->sample_aspect_ratio.num > 0 && avctx->sample_aspect_ratio.den > 0 &&
+        av_cmp_q(avctx->sample_aspect_ratio, (AVRational){ 1, 1 })) {
+        AVRational sar;
+        av_reduce(&sar.num, &sar.den, avctx->sample_aspect_ratio.num,
+                  avctx->sample_aspect_ratio.den, UINT16_MAX);
+        av_strlcatf(opts, sizeof(opts), "sample_aspect_ratio=%d/%d:", sar.num, sar.den);
     }
 
     if (opts[0]) {
