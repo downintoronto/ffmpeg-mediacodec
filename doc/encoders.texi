@@ -3672,6 +3672,18 @@ The following options only have an effect on the encoders of Qualcomm:
 Percentage by which the variable bitrate mode may exceed the bitrate. Encoders
 only know a few steps. The default is 0. @code{-1} leaves it to the codec, which
 usually means 25.
+
+@item chroma_qp_offset @var{integer}
+Difference between the quantization parameters of chroma and luma. Lower values
+spend more bits on chroma. The codecs known so far only distinguish -12 from
+everything else, which they take as 0. By default the codec decides, and the HEVC
+encoder takes -12 for 10-bit video, which costs a lot of bits. 0 gives luma the same
+quality at a clearly lower bitrate.
+
+@item qp_i_init @var{integer}
+@item qp_p_init @var{integer}
+@item qp_b_init @var{integer}
+Quantization parameter that the rate control starts with, for I, P and B frames.
 @end table
 
 @subsection Examples

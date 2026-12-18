@@ -56,6 +56,8 @@
 
 /* Settings of Qualcomm's encoders */
 #define KEY_BITRATE_BOOST "vendor.qti-ext-enc-bitrate-boost-margin.value"
+#define KEY_CHROMA_OFFSET "vendor.qti-ext-enc-chroma-qp-offset.value"
+#define CHROMA_QP_OFFSET_DEFAULT -13  // leave it to the codec
 
 enum BitrateMode {
     /* Constant quality mode */
@@ -136,6 +138,10 @@ typedef struct MediaCodecEncContext {
     int qp_i_max;
     int qp_p_max;
     int qp_b_max;
+    int qp_i_init;
+    int qp_p_init;
+    int qp_b_init;
+    int chroma_qp_offset;
     int bitrate_boost;
     AVDictionary *format_params;
 } MediaCodecEncContext;
@@ -534,6 +540,15 @@ static int mediacodec_set_qp_range(AVCodecContext *avctx,
                                    FFAMediaFormat *format)
 {
     MediaCodecEncContext *s = avctx->priv_data;
+    const struct {
+        const char *enable, *key;
+        int qp;
+    } init_qp[] = {
+        { "vendor.qti-ext-enc-initial-qp.qp-i-enable", "vendor.qti-ext-enc-initial-qp.qp-i", s->qp_i_init },
+        { "vendor.qti-ext-enc-initial-qp.qp-p-enable", "vendor.qti-ext-enc-initial-qp.qp-p", s->qp_p_init },
+        { "vendor.qti-ext-enc-initial-qp.qp-b-enable", "vendor.qti-ext-enc-initial-qp.qp-b", s->qp_b_init },
+    };
+
     const int max_qp = avctx->codec_id == AV_CODEC_ID_H264 ||
                        avctx->codec_id == AV_CODEC_ID_HEVC ? 51 : 255;
 
@@ -578,6 +593,13 @@ static int mediacodec_set_qp_range(AVCodecContext *avctx,
         ff_AMediaFormat_setInt32(format, "video-qp-p-max", s->qp_p_max);
     if (s->qp_b_max >= 0)
         ff_AMediaFormat_setInt32(format, "video-qp-b-max", s->qp_b_max);
+
+    for (int i = 0; i < FF_ARRAY_ELEMS(init_qp); i++) {
+        if (init_qp[i].qp < 0)
+            continue;
+        ff_AMediaFormat_setInt32(format, init_qp[i].enable, 1);
+        ff_AMediaFormat_setInt32(format, init_qp[i].key, init_qp[i].qp);
+    }
 
     return 0;
 }
@@ -877,6 +899,8 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
 
     if (s->bitrate_boost >= 0)
         ff_AMediaFormat_setInt32(format, KEY_BITRATE_BOOST, s->bitrate_boost);
+    if (s->chroma_qp_offset != CHROMA_QP_OFFSET_DEFAULT)
+        ff_AMediaFormat_setInt32(format, KEY_CHROMA_OFFSET, s->chroma_qp_offset);
 
     ret = ff_AMediaFormat_setParams(format, s->format_params, avctx);
     if (ret < 0)
@@ -1625,9 +1649,19 @@ static const FFCodecDefault mediacodec_defaults[] = {
                     OFFSET(qp_p_max), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE },                      \
     { "qp_b_max", "maximum quantization parameter for B frame",                                             \
                     OFFSET(qp_b_max), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE },                      \
+    { "qp_i_init", "initial quantization parameter for I frame (Qualcomm)",                                 \
+                    OFFSET(qp_i_init), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE },                     \
+    { "qp_p_init", "initial quantization parameter for P frame (Qualcomm)",                                 \
+                    OFFSET(qp_p_init), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE },                     \
+    { "qp_b_init", "initial quantization parameter for B frame (Qualcomm)",                                 \
+                    OFFSET(qp_b_init), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE },                     \
     { "bitrate_boost", "Percentage by which VBR may exceed the bitrate, -1 for the default of the codec "   \
                     "(Qualcomm)",                                                                           \
                     OFFSET(bitrate_boost), AV_OPT_TYPE_INT, {.i64 = 0}, -1, 100, VE },                      \
+    { "chroma_qp_offset", "Chroma QP offset, lower values spend more bits on chroma, -13 for the "          \
+                    "default of the codec (Qualcomm)",                                                      \
+                    OFFSET(chroma_qp_offset), AV_OPT_TYPE_INT, {.i64 = CHROMA_QP_OFFSET_DEFAULT},           \
+                    CHROMA_QP_OFFSET_DEFAULT, 12, VE },                                                     \
     { "format_params", "More MediaFormat entries for the codec, a :-separated list of key=value",           \
                     OFFSET(format_params), AV_OPT_TYPE_DICT, {0}, 0, 0, VE },                               \
     FF_DTS_GEN_REORDER_DELAY_OPTION(OFFSET(reorder_delay), VE),                                             \
