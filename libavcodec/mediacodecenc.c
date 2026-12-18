@@ -72,6 +72,9 @@ typedef struct MediaCodecEncContext {
 
     int width;
     int height;
+    /* Layout of the input buffers, the stride in bytes */
+    int stride;
+    int slice_height;
 
     uint8_t *extradata;
     int extradata_size;
@@ -233,34 +236,56 @@ static int mediacodec_init_bsf(AVCodecContext *avctx)
     return ret;
 }
 
-static void copy_frame_to_buffer(AVCodecContext *avctx, const AVFrame *frame,
-                                 uint8_t *dst, size_t size)
+/* Where the codec expects the planes in its input buffers. Before Android 9 there
+ * is no way to ask, so assume that they follow each other without gaps. */
+static void mediacodec_init_input_layout(AVCodecContext *avctx)
 {
     MediaCodecEncContext *s = avctx->priv_data;
-    uint8_t *dst_data[4] = {};
-    int dst_linesize[4] = {};
+    FFAMediaFormat *format;
+    int32_t stride = 0, slice_height = 0;
+
+    s->stride = s->width;
+    s->slice_height = s->height;
+
+    format = ff_AMediaCodec_getInputFormat(s->codec);
+    if (!format)
+        return;
+
+    ff_AMediaFormat_getInt32(format, "stride", &stride);
+    ff_AMediaFormat_getInt32(format, "slice-height", &slice_height);
+    ff_AMediaFormat_delete(format);
+
+    s->stride = FFMAX(s->stride, stride);
+    s->slice_height = FFMAX(s->slice_height, slice_height);
+    av_log(avctx, AV_LOG_VERBOSE, "Input buffers have a stride of %d bytes and %d rows\n",
+           s->stride, s->slice_height);
+}
+
+static int copy_frame_to_buffer(AVCodecContext *avctx, const AVFrame *frame,
+                                uint8_t *dst, size_t size)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    const size_t luma_size = (size_t)s->stride * s->slice_height;
+    uint8_t *dst_data[4] = { dst, dst + luma_size };
+    int dst_linesize[4] = { s->stride, s->stride };
 
     if (avctx->pix_fmt == AV_PIX_FMT_YUV420P) {
-        dst_data[0] = dst;
-        dst_data[1] = dst + s->width * s->height;
-        dst_data[2] = dst_data[1] + s->width * s->height / 4;
+        dst_linesize[1] = dst_linesize[2] = s->stride / 2;
+        dst_data[2] = dst_data[1] + luma_size / 4;
+    }
 
-        dst_linesize[0] = s->width;
-        dst_linesize[1] = dst_linesize[2] = s->width / 2;
-    } else if (avctx->pix_fmt == AV_PIX_FMT_NV12) {
-        dst_data[0] = dst;
-        dst_data[1] = dst + s->width * s->height;
-
-        dst_linesize[0] = s->width;
-        dst_linesize[1] = s->width;
-    } else {
-        av_assert0(0);
+    /* The rows below the picture may be missing after the last plane */
+    if (size < luma_size + luma_size / 2 - (size_t)s->stride * ((s->slice_height - avctx->height) / 2)) {
+        av_log(avctx, AV_LOG_ERROR, "The input buffer is too small: %zu bytes for stride %d, %d rows\n",
+               size, s->stride, s->slice_height);
+        return AVERROR_EXTERNAL;
     }
 
     av_image_copy2(dst_data, dst_linesize, frame->data, frame->linesize,
                    avctx->pix_fmt, avctx->width, avctx->height);
-}
 
+    return 0;
+}
 
 static void on_error(FFAMediaCodec *codec, void *userdata, int error,
                      const char *detail)
@@ -621,6 +646,9 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         goto bailout;
     }
 
+    if (!s->window)
+        mediacodec_init_input_layout(avctx);
+
     if (s->async_mode) {
         FFAMediaCodecOnAsyncNotifyCallback cb = {
                 .onAsyncInputAvailable = on_input_available,
@@ -865,7 +893,11 @@ static int mediacodec_send(AVCodecContext *avctx,
 
     if (frame) {
         input_buf = ff_AMediaCodec_getInputBuffer(codec, index, &input_size);
-        copy_frame_to_buffer(avctx, frame, input_buf, input_size);
+        if (!input_buf)
+            return AVERROR_EXTERNAL;
+        ret = copy_frame_to_buffer(avctx, frame, input_buf, input_size);
+        if (ret < 0)
+            return ret;
 
         pts = av_rescale_q(frame->pts, avctx->time_base, AV_TIME_BASE_Q);
         ff_dts_gen_record_pts(&s->dts_gen, frame->pts);
