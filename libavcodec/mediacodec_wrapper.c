@@ -2723,6 +2723,11 @@ static struct {
 } color_transfer_map[] = {
     { COLOR_TRANSFER_LINEAR,        AVCOL_TRC_LINEAR        },
     { COLOR_TRANSFER_SDR_VIDEO,     AVCOL_TRC_SMPTE170M     },
+    /* The same curve under other names. Only used from AVCodecContext to
+     * MediaFormat, the other way round the first entry is found. */
+    { COLOR_TRANSFER_SDR_VIDEO,     AVCOL_TRC_BT709         },
+    { COLOR_TRANSFER_SDR_VIDEO,     AVCOL_TRC_BT2020_10     },
+    { COLOR_TRANSFER_SDR_VIDEO,     AVCOL_TRC_BT2020_12     },
     { COLOR_TRANSFER_ST2084,        AVCOL_TRC_SMPTEST2084   },
     { COLOR_TRANSFER_HLG,           AVCOL_TRC_ARIB_STD_B67  },
 };
