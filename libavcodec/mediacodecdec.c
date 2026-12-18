@@ -140,6 +140,10 @@ static int h264_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
     int is_avc = 0;
     int nal_length_size = 0;
 
+    /* The codec finds the parameter sets in the bitstream then */
+    if (!avctx->extradata_size)
+        return 0;
+
     ret = ff_h264_decode_extradata(avctx->extradata, avctx->extradata_size,
                                    &ps, &is_avc, &nal_length_size, 0, avctx);
     if (ret < 0) {
@@ -213,6 +217,10 @@ static int hevc_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
     int vps_data_size = 0;
     int sps_data_size = 0;
     int pps_data_size = 0;
+
+    /* The codec finds the parameter sets in the bitstream then */
+    if (!avctx->extradata_size)
+        return 0;
 
     ret = ff_hevc_decode_extradata(avctx->extradata, avctx->extradata_size,
                                    &ps, &sei, &is_nalff, &nal_length_size, 0, 1, avctx);
