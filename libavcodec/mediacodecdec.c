@@ -69,6 +69,7 @@ typedef struct MediaCodecContext {
     char *codec_name;
     // Ref. MediaFormat KEY_OPERATING_RATE
     int operating_rate;
+    AVDictionary *format_params;
 } MediaCodecContext;
 
 static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
@@ -582,6 +583,9 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
     }
     if (s->operating_rate > 0)
         ff_AMediaFormat_setInt32(format, "operating-rate", s->operating_rate);
+    ret = ff_AMediaFormat_setParams(format, s->format_params, avctx);
+    if (ret < 0)
+        goto done;
 
     s->ctx = av_mallocz(sizeof(*s->ctx));
     if (!s->ctx) {
@@ -602,6 +606,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
         goto done;
     }
     s->ctx->requested_name = NULL;
+    ff_AMediaCodec_checkParams(s->ctx->codec, s->format_params, avctx);
 
     av_log(avctx, AV_LOG_INFO,
            "MediaCodec started successfully: codec = %s, ret = %d\n",
@@ -761,6 +766,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
                     OFFSET(codec_name), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",
             OFFSET(operating_rate), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
+    { "format_params", "More MediaFormat entries for the codec, a :-separated list of key=value",
+            OFFSET(format_params), AV_OPT_TYPE_DICT, {0}, 0, 0, VD },
     { NULL }
 };
 

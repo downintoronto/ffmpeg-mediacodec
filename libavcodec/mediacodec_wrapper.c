@@ -21,6 +21,7 @@
  */
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <jni.h>
 #include <stdbool.h>
 #include <media/NdkMediaFormat.h>
@@ -28,6 +29,8 @@
 #include <android/native_window_jni.h>
 
 #include "libavutil/avassert.h"
+#include "libavutil/eval.h"
+#include "libavutil/macros.h"
 #include "libavutil/mem.h"
 #include "libavutil/avstring.h"
 
@@ -2879,4 +2882,104 @@ int ff_AMediaFormatColorTransfer_from_AVColorTransfer(
             return color_transfer_map[i].mf_transfer;
 
     return COLOR_TRANSFER_UNSPECIFIED;
+}
+
+enum ParamType { PARAM_INT32, PARAM_INT64, PARAM_FLOAT, PARAM_STRING };
+
+static enum ParamType parse_param(const char *value, int64_t *integer, float *number)
+{
+    const int hex = !av_strncasecmp(value, "0x", 2);
+    char *end;
+
+    errno = 0;
+    *integer = strtoll(value, &end, hex ? 16 : 10);
+    if (end != value && !errno && (!*end || !strcmp(end, "L")))
+        return *end ? PARAM_INT64 : PARAM_INT32;
+
+    *number = av_strtod(value, &end);
+    if (end != value && !hex && (!*end || !strcmp(end, "f")))
+        return PARAM_FLOAT;
+
+    return PARAM_STRING;
+}
+
+int ff_AMediaFormat_setParams(FFAMediaFormat *format, const AVDictionary *params, void *log_ctx)
+{
+    const AVDictionaryEntry *e = NULL;
+
+    while ((e = av_dict_iterate(params, e))) {
+        int64_t integer;
+        float number;
+
+        switch (parse_param(e->value, &integer, &number)) {
+        case PARAM_INT32:
+            if (integer != (int32_t)integer) {
+                av_log(log_ctx, AV_LOG_ERROR, "%s=%s does not fit into 32 bits. If the codec "
+                       "expects an int64 there, write %sL\n", e->key, e->value, e->value);
+                return AVERROR(EINVAL);
+            }
+            ff_AMediaFormat_setInt32(format, e->key, integer);
+            break;
+        case PARAM_INT64:
+            ff_AMediaFormat_setInt64(format, e->key, integer);
+            break;
+        case PARAM_FLOAT:
+            ff_AMediaFormat_setFloat(format, e->key, number);
+            break;
+        case PARAM_STRING:
+            ff_AMediaFormat_setString(format, e->key, e->value);
+            break;
+        }
+    }
+
+    return 0;
+}
+
+static int has_param(FFAMediaFormat *format, const char *key, enum ParamType type)
+{
+    const char *string = NULL;
+    int32_t i32;
+    int64_t i64;
+    float number;
+    int ret = 0;
+
+    switch (type) {
+    case PARAM_INT32:  return ff_AMediaFormat_getInt32(format, key, &i32);
+    case PARAM_INT64:  return ff_AMediaFormat_getInt64(format, key, &i64);
+    case PARAM_FLOAT:  return ff_AMediaFormat_getFloat(format, key, &number);
+    case PARAM_STRING:
+        ret = ff_AMediaFormat_getString(format, key, &string);
+        av_freep(&string);
+    }
+
+    return ret;
+}
+
+void ff_AMediaCodec_checkParams(FFAMediaCodec *codec, const AVDictionary *params, void *log_ctx)
+{
+    const AVDictionaryEntry *e = NULL;
+    FFAMediaFormat *formats[2];
+
+    if (!params)
+        return;
+
+    formats[0] = ff_AMediaCodec_getInputFormat(codec);
+    formats[1] = ff_AMediaCodec_getOutputFormat(codec);
+
+    while ((e = av_dict_iterate(params, e))) {
+        int64_t integer;
+        float number;
+        const enum ParamType type = parse_param(e->value, &integer, &number);
+
+        /* Standard entries are not all reported, so nothing can be said about them */
+        if (av_strstart(e->key, "vendor.", NULL) &&
+            !(formats[0] && has_param(formats[0], e->key, type)) &&
+            !(formats[1] && has_param(formats[1], e->key, type)))
+            av_log(log_ctx, AV_LOG_WARNING, "The codec does not know %s, or expects another "
+                   "type of value\n", e->key);
+    }
+
+    for (int i = 0; i < FF_ARRAY_ELEMS(formats); i++)
+        if (formats[i])
+            ff_AMediaFormat_delete(formats[i]);
 }

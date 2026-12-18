@@ -26,6 +26,8 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "libavutil/dict.h"
+
 #include "avcodec.h"
 #include "mediacodec_surface.h"
 
@@ -406,6 +408,19 @@ static inline int ff_AMediaCodec_setAsyncNotifyCallback(FFAMediaCodec *codec,
 {
     return codec->setAsyncNotifyCallback(codec, callback, userdata);
 }
+
+/**
+ * Add entries chosen by the user to a format. The type follows from the value:
+ * 12 is an int32, 12L an int64, 1.5 and 12f are floats, the rest are strings.
+ */
+int ff_AMediaFormat_setParams(FFAMediaFormat *format, const AVDictionary *params, void *log_ctx);
+
+/**
+ * Warn about vendor specific entries that the codec does not know. It ignores them
+ * without an error, also if only the type is wrong. Has to be called after
+ * ff_AMediaCodec_configure().
+ */
+void ff_AMediaCodec_checkParams(FFAMediaCodec *codec, const AVDictionary *params, void *log_ctx);
 
 int ff_Build_SDK_INT(AVCodecContext *avctx);
 

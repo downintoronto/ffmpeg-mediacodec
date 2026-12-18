@@ -132,6 +132,7 @@ typedef struct MediaCodecEncContext {
     int qp_i_max;
     int qp_p_max;
     int qp_b_max;
+    AVDictionary *format_params;
 } MediaCodecEncContext;
 
 enum {
@@ -838,6 +839,10 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
     if (s->operating_rate > 0)
         ff_AMediaFormat_setInt32(format, "operating-rate", s->operating_rate);
 
+    ret = ff_AMediaFormat_setParams(format, s->format_params, avctx);
+    if (ret < 0)
+        goto bailout;
+
     ret = ff_AMediaCodec_getConfigureFlagEncode(s->codec);
     ret = ff_AMediaCodec_configure(s->codec, format, s->window, NULL, ret);
     if (ret) {
@@ -847,6 +852,9 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
                                         "support yuv420p as encoder input format.\n");
         goto bailout;
     }
+
+    if (!s->is_helper)
+        ff_AMediaCodec_checkParams(s->codec, s->format_params, avctx);
 
     if (avctx->pix_fmt != AV_PIX_FMT_MEDIACODEC)
         mediacodec_init_input_layout(avctx);
@@ -1576,6 +1584,8 @@ static const FFCodecDefault mediacodec_defaults[] = {
                     OFFSET(qp_p_max), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE },                      \
     { "qp_b_max", "maximum quantization parameter for B frame",                                             \
                     OFFSET(qp_b_max), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE },                      \
+    { "format_params", "More MediaFormat entries for the codec, a :-separated list of key=value",           \
+                    OFFSET(format_params), AV_OPT_TYPE_DICT, {0}, 0, 0, VE },                               \
     FF_DTS_GEN_REORDER_DELAY_OPTION(OFFSET(reorder_delay), VE),                                             \
 
 

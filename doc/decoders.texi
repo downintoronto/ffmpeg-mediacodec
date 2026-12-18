@@ -261,6 +261,13 @@ Decode to memory.
 Use the codec with this name, for example @code{c2.qti.hevc.decoder.low_latency}.
 By default the system chooses, which normally means the first hardware decoder.
 The name of the codec in use is printed when the decoder starts.
+
+@item format_params @var{dictionary}
+More entries for the MediaFormat that the codec is configured with, as a
+@samp{:}-separated list of @var{key}=@var{value}. The type of an entry follows from
+its value: @code{12} is an int32, @code{12L} an int64, @code{1.5} and @code{12f} are
+floats, everything else is a string. There is a warning if the codec does not know
+one of the vendor-specific entries.
 @end table
 
 @section QSV Decoders

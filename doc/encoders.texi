@@ -3647,7 +3647,27 @@ Maximum quantization parameter for P frame.
 @item qp_b_max @var{integer}
 Maximum quantization parameter for B frame.
 
+@item format_params @var{dictionary}
+More entries for the MediaFormat that the codec is configured with, as a
+@samp{:}-separated list of @var{key}=@var{value}. This also reaches the settings
+that only exist in the codecs of one vendor. They take precedence over all other
+options. The type of an entry follows from its value: @code{12} is an int32,
+@code{12L} an int64, @code{1.5} and @code{12f} are floats, everything else is a
+string.
+
+Codecs ignore entries that they do not know or that have the wrong type. There is a
+warning if that happens to a vendor-specific one.
 @end table
+
+@subsection Examples
+
+@itemize
+@item
+Write access unit delimiters, with a setting of Qualcomm's encoders:
+@example
+ffmpeg -i INPUT -c:v hevc_mediacodec -b:v 5M -format_params vendor.qti-ext-enc-access-unit-delimiter.value=1 OUTPUT
+@end example
+@end itemize
 
 @section MediaFoundation
 
