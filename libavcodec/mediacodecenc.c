@@ -173,41 +173,52 @@ static int extract_extradata_support(AVCodecContext *avctx)
 static int mediacodec_init_bsf(AVCodecContext *avctx)
 {
     MediaCodecEncContext *s = avctx->priv_data;
-    char str[128] = {0};
+    const char *metadata_bsf = avctx->codec_id == AV_CODEC_ID_H264 ? "h264_metadata" :
+                               avctx->codec_id == AV_CODEC_ID_HEVC ? "hevc_metadata" : NULL;
+    char opts[192] = {0};
+    char str[256] = {0};
     int ret;
     int crop_right = s->width - avctx->width;
     int crop_bottom = s->height - avctx->height;
 
-    /* Nothing can be done for this format now */
-    if (avctx->pix_fmt == AV_PIX_FMT_MEDIACODEC)
-        return 0;
-
-    s->extract_extradata = (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) &&
-                           extract_extradata_support(avctx);
-    if (!crop_right && !crop_bottom && !s->extract_extradata)
-        return 0;
-
-    ret = 0;
-    if (crop_right || crop_bottom) {
+    if (metadata_bsf && (crop_right || crop_bottom)) {
         if (avctx->codec_id == AV_CODEC_ID_H264)
-            ret = snprintf(str, sizeof(str), "h264_metadata=crop_right=%d:crop_bottom=%d",
-                           crop_right, crop_bottom);
-        else if (avctx->codec_id == AV_CODEC_ID_HEVC)
+            av_strlcatf(opts, sizeof(opts), "crop_right=%d:crop_bottom=%d:",
+                        crop_right, crop_bottom);
+        else
             /* Encoder can use CTU size larger than 16x16, so the real crop
              * margin can be larger than crop_right/crop_bottom. Let bsf figure
              * out the real crop margin.
              */
-            ret = snprintf(str, sizeof(str), "hevc_metadata=width=%d:height=%d",
-                           avctx->width, avctx->height);
-        if (ret >= sizeof(str))
-            return AVERROR_BUFFER_TOO_SMALL;
+            av_strlcatf(opts, sizeof(opts), "width=%d:height=%d:",
+                        avctx->width, avctx->height);
     }
 
-    if (s->extract_extradata) {
-        ret = av_strlcatf(str, sizeof(str), "%sextract_extradata", ret ? "," : "");
-        if (ret >= sizeof(str))
-            return AVERROR_BUFFER_TOO_SMALL;
+    /* Without a color description MediaCodec guesses one from the resolution
+     * and writes it into the stream. Mark it as unspecified instead. */
+    if (metadata_bsf) {
+        if (avctx->color_primaries == AVCOL_PRI_UNSPECIFIED)
+            av_strlcatf(opts, sizeof(opts), "colour_primaries=%d:", AVCOL_PRI_UNSPECIFIED);
+        if (avctx->color_trc == AVCOL_TRC_UNSPECIFIED)
+            av_strlcatf(opts, sizeof(opts), "transfer_characteristics=%d:", AVCOL_TRC_UNSPECIFIED);
+        if (avctx->colorspace == AVCOL_SPC_UNSPECIFIED)
+            av_strlcatf(opts, sizeof(opts), "matrix_coefficients=%d:", AVCOL_SPC_UNSPECIFIED);
     }
+
+    if (opts[0]) {
+        opts[strlen(opts) - 1] = 0;     // the last colon
+        av_strlcatf(str, sizeof(str), "%s=%s", metadata_bsf, opts);
+    }
+
+    /* It is extracted by encoding a frame, which needs frames in memory */
+    s->extract_extradata = avctx->pix_fmt != AV_PIX_FMT_MEDIACODEC &&
+                           (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) &&
+                           extract_extradata_support(avctx);
+    if (s->extract_extradata)
+        av_strlcatf(str, sizeof(str), "%sextract_extradata", str[0] ? "," : "");
+
+    if (!str[0])
+        return 0;
 
     ret = av_bsf_list_parse_str(str, &s->bsf);
     if (ret < 0)
