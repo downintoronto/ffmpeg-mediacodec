@@ -758,7 +758,11 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
             av_log(dp, AV_LOG_ERROR, "Decoding error: %s\n", av_err2str(ret));
             dp->dec.decode_errors++;
 
-            if (exit_on_error)
+            /* Broken data is no reason to stop, but this is about the decoder
+             * itself. Hardware does not recover from it, and the output would
+             * end here without anyone noticing. */
+            if (exit_on_error ||
+                (ret == AVERROR_EXTERNAL && dec->codec->capabilities & AV_CODEC_CAP_HARDWARE))
                 return ret;
 
             continue;
