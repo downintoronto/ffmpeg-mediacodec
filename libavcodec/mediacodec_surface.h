@@ -40,6 +40,9 @@ int ff_mediacodec_surface_unref(FFANativeWindow *window, void *log_ctx);
  * Nothing can be rendered into it. */
 FFANativeWindow *ff_mediacodec_surface_create_placeholder(int width, int height, void *log_ctx);
 
+/* Give up a reference to an ANativeWindow. */
+void ff_mediacodec_surface_release_native(void *native_window);
+
 /* Let window refer to another ANativeWindow instead of the current one. */
 void ff_mediacodec_surface_replace(FFANativeWindow *window, void *native_window);
 

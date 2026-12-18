@@ -30,6 +30,8 @@
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/thread.h"
+#include "libavutil/time.h"
+#include "libavutil/timestamp.h"
 
 #include "avcodec.h"
 #include "bsf.h"
@@ -46,6 +48,11 @@
 #define INPUT_DEQUEUE_TIMEOUT_US 8000
 #define OUTPUT_DEQUEUE_TIMEOUT_US 8000
 #define DEFAULT_KEYFRAME_INTERVAL 6 // seconds
+/* How long to wait for the next output at the end of the stream, in 1/10 seconds */
+#define MAX_EOF_WAIT 100
+/* Frames after which there must have been some output, far more than any encoder
+ * looks ahead */
+#define MAX_FRAMES_WITHOUT_OUTPUT 120
 
 enum BitrateMode {
     /* Constant quality mode */
@@ -61,6 +68,8 @@ enum BitrateMode {
 typedef struct MediaCodecAsyncOutput {
     int32_t index;
     FFAMediaCodecBufferInfo buf_info;
+    /* The payload, if it was collected and the buffer is back at the codec */
+    uint8_t *data;
 } MediaCodecAsyncOutput;
 
 typedef struct MediaCodecEncContext {
@@ -69,6 +78,12 @@ typedef struct MediaCodecEncContext {
     int use_ndk_codec;
     const char *name;
     FFANativeWindow *window;
+    /* The input frames are rendered into our own window */
+    int zero_copy;
+    int attached;
+    int eos;
+    int64_t nb_rendered;
+    int64_t nb_packets;
 
     int width;
     int height;
@@ -102,6 +117,12 @@ typedef struct MediaCodecEncContext {
     AVCond output_cond;
     int encode_status;
     AVFifo *async_output;
+
+    /* Only for zero-copy, see collect_output() */
+    pthread_t collector;
+    int collecting;
+    int stop_collecting;
+    AVFifo *collected;
 
     int qp_i_min;
     int qp_p_min;
@@ -314,7 +335,7 @@ static void on_error(FFAMediaCodec *codec, void *userdata, int error,
     ff_mutex_unlock(&s->output_mutex);
     ff_mutex_unlock(&s->input_mutex);
 
-    ff_cond_signal(&s->output_cond);
+    ff_cond_broadcast(&s->output_cond);
     ff_cond_signal(&s->input_cond);
 }
 
@@ -350,11 +371,91 @@ static void on_output_available(FFAMediaCodec *codec, void *userdata,
     ff_mutex_lock(&s->output_mutex);
     ret = av_fifo_write(s->async_output, &output, 1);
     if (ret >= 0)
-        ff_cond_signal(&s->output_cond);
+        ff_cond_broadcast(&s->output_cond);
     ff_mutex_unlock(&s->output_mutex);
 
     if (ret < 0)
         on_error(codec, userdata, ret, "av_fifo_write failed");
+}
+
+/* With zero-copy, a thread takes the output out of the codec as soon as it is
+ * there. The codec has few buffers for it, and takes no more input when they are
+ * all in use. Our caller may be waiting for the next frame, which the decoder
+ * cannot produce before the codec takes one, and nobody would ever collect the
+ * output.
+ * The callback cannot do this, it runs on the thread that carries out the calls
+ * to the codec. */
+static void *collect_output(void *arg)
+{
+    AVCodecContext *avctx = arg;
+    MediaCodecEncContext *s = avctx->priv_data;
+
+    ff_thread_setname("mediacodec-out");
+
+    ff_mutex_lock(&s->output_mutex);
+    while (1) {
+        MediaCodecAsyncOutput output;
+        const uint8_t *data = NULL;
+        size_t size;
+
+        if (s->stop_collecting || s->encode_status)
+            break;
+        if (av_fifo_read(s->async_output, &output, 1) < 0) {
+            ff_cond_wait(&s->output_cond, &s->output_mutex);
+            continue;
+        }
+        ff_mutex_unlock(&s->output_mutex);
+
+        if (output.buf_info.size > 0)
+            data = ff_AMediaCodec_getOutputBuffer(s->codec, output.index, &size);
+        if (data)
+            output.data = av_memdup(data + output.buf_info.offset, output.buf_info.size);
+        output.buf_info.offset = 0;
+        ff_AMediaCodec_releaseOutputBuffer(s->codec, output.index, 0);
+
+        ff_mutex_lock(&s->output_mutex);
+        if ((output.buf_info.size > 0 && !output.data) ||
+            av_fifo_write(s->collected, &output, 1) < 0) {
+            av_free(output.data);
+            s->encode_status = AVERROR(ENOMEM);
+        }
+        ff_cond_broadcast(&s->output_cond);
+    }
+    ff_mutex_unlock(&s->output_mutex);
+
+    return NULL;
+}
+
+static int start_collecting(AVCodecContext *avctx)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    int ret;
+
+    s->stop_collecting = 0;
+    ret = pthread_create(&s->collector, NULL, collect_output, avctx);
+    if (ret)
+        return AVERROR(ret);
+    s->collecting = 1;
+
+    return 0;
+}
+
+/* Stop the thread and forget what it has collected */
+static void stop_collecting(AVCodecContext *avctx)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    MediaCodecAsyncOutput output;
+
+    if (s->collecting) {
+        ff_mutex_lock(&s->output_mutex);
+        s->stop_collecting = 1;
+        ff_cond_broadcast(&s->output_cond);
+        ff_mutex_unlock(&s->output_mutex);
+        pthread_join(s->collector, NULL);
+        s->collecting = 0;
+    }
+    while (s->collected && av_fifo_read(s->collected, &output, 1) >= 0)
+        av_free(output.data);
 }
 
 static void on_format_changed(FFAMediaCodec *codec, void *userdata,
@@ -381,8 +482,10 @@ static int mediacodec_init_async_state(AVCodecContext *avctx)
     s->input_index = av_fifo_alloc2(fifo_size, sizeof(int32_t), AV_FIFO_FLAG_AUTO_GROW);
     s->async_output = av_fifo_alloc2(fifo_size, sizeof(MediaCodecAsyncOutput),
                                      AV_FIFO_FLAG_AUTO_GROW);
+    s->collected = av_fifo_alloc2(fifo_size, sizeof(MediaCodecAsyncOutput),
+                                  AV_FIFO_FLAG_AUTO_GROW);
 
-    if (!s->input_index || !s->async_output)
+    if (!s->input_index || !s->async_output || !s->collected)
         return AVERROR(ENOMEM);
 
     return 0;
@@ -403,6 +506,7 @@ static void mediacodec_uninit_async_state(AVCodecContext *avctx)
 
     av_fifo_freep2(&s->input_index);
     av_fifo_freep2(&s->async_output);
+    av_fifo_freep2(&s->collected);
 
     s->async_mode = 0;
 }
@@ -446,10 +550,14 @@ static void mediacodec_set_qp_range(AVCodecContext *avctx,
  * accept every frame without an error and never output anything. */
 static int mediacodec_check_profile(AVCodecContext *avctx)
 {
-    const int is_10bit = avctx->pix_fmt == AV_PIX_FMT_P010;
+    const enum AVPixelFormat pix_fmt =
+        avctx->pix_fmt != AV_PIX_FMT_MEDIACODEC ? avctx->pix_fmt :
+        avctx->hw_frames_ctx ? ((AVHWFramesContext *)avctx->hw_frames_ctx->data)->sw_format :
+        AV_PIX_FMT_NONE;
+    const int is_10bit = pix_fmt == AV_PIX_FMT_P010;
     int profile_10bit;
 
-    if (avctx->pix_fmt == AV_PIX_FMT_MEDIACODEC)
+    if (pix_fmt == AV_PIX_FMT_NONE)
         return 0;
 
     switch (avctx->codec_id) {
@@ -460,7 +568,11 @@ static int mediacodec_check_profile(AVCodecContext *avctx)
         avctx->bits_per_raw_sample = is_10bit ? 10 : 8;
         return 0;
     default:
-        return 0;
+        if (!is_10bit)
+            return 0;
+        av_log(avctx, AV_LOG_ERROR, "MediaCodec encoders for %s only take 8-bit video. "
+               "Decode to memory to have it converted.\n", avcodec_get_name(avctx->codec_id));
+        return AVERROR(ENOSYS);
     }
 
     if (is_10bit && avctx->profile == AV_PROFILE_UNKNOWN)
@@ -516,6 +628,39 @@ static void mediacodec_set_frame_rate(AVCodecContext *avctx, FFAMediaFormat *for
            av_q2d(rate), interval);
 }
 
+/* The callbacks of the input frames, if they can be rendered into any window */
+static const AVMediaCodecFramesContext *get_frames_hwctx(AVCodecContext *avctx)
+{
+    const AVHWFramesContext *frames;
+    const AVMediaCodecFramesContext *hwctx;
+
+    if (avctx->pix_fmt != AV_PIX_FMT_MEDIACODEC || !avctx->hw_frames_ctx)
+        return NULL;
+    frames = (const AVHWFramesContext *)avctx->hw_frames_ctx->data;
+    if (frames->format != AV_PIX_FMT_MEDIACODEC)
+        return NULL;
+    hwctx = frames->hwctx;
+
+    return hwctx->attach && hwctx->render ? hwctx : NULL;
+}
+
+static int mediacodec_create_window(AVCodecContext *avctx)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    void *native_window = NULL;
+    int ret = ff_AMediaCodec_createInputSurface(s->codec, &native_window);
+
+    if (ret < 0) {
+        av_log(avctx, AV_LOG_ERROR, "Cannot create an input window, %s\n", av_err2str(ret));
+        return ret;
+    }
+
+    s->window = ff_mediacodec_surface_ref(NULL, native_window, avctx);
+    ff_mediacodec_surface_release_native(native_window);
+
+    return s->window ? 0 : AVERROR(ENOMEM);
+}
+
 static av_cold int mediacodec_init(AVCodecContext *avctx)
 {
     const char *codec_mime = NULL;
@@ -524,6 +669,10 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
     int ret;
     int delay;
 
+    s->zero_copy = !!get_frames_hwctx(avctx);
+    if (s->zero_copy)
+        s->async_mode = 1;
+
     // Init async state first, so we can do cleanup safely on error path.
     ret = mediacodec_init_async_state(avctx);
     if (ret < 0)
@@ -531,6 +680,10 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
 
     if (s->use_ndk_codec < 0)
         s->use_ndk_codec = !av_jni_get_java_vm(avctx);
+    if (s->zero_copy && !s->use_ndk_codec) {
+        av_log(avctx, AV_LOG_ERROR, "Zero-copy needs the NDK backend, see the option ndk_codec\n");
+        return AVERROR(ENOSYS);
+    }
 
     switch (avctx->codec_id) {
     case AV_CODEC_ID_H264:
@@ -583,14 +736,14 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         s->width = avctx->width;
         s->height = avctx->height;
         if (s->width % 16 || s->height % 16)
-            av_log(avctx, AV_LOG_WARNING,
+            av_log(avctx, s->zero_copy ? AV_LOG_VERBOSE : AV_LOG_WARNING,
                     "Video size %dx%d isn't align to 16, it may have device compatibility issue\n",
                     s->width, s->height);
     }
     ff_AMediaFormat_setInt32(format, "width", s->width);
     ff_AMediaFormat_setInt32(format, "height", s->height);
 
-    if (avctx->pix_fmt == AV_PIX_FMT_MEDIACODEC) {
+    if (avctx->pix_fmt == AV_PIX_FMT_MEDIACODEC && !s->zero_copy) {
         AVMediaCodecContext *user_ctx = avctx->hwaccel_context;
         if (avctx->hw_device_ctx) {
             AVHWDeviceContext *device_ctx = (AVHWDeviceContext*)(avctx->hw_device_ctx->data);
@@ -693,7 +846,7 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         goto bailout;
     }
 
-    if (!s->window)
+    if (avctx->pix_fmt != AV_PIX_FMT_MEDIACODEC)
         mediacodec_init_input_layout(avctx);
 
     if (s->async_mode) {
@@ -705,12 +858,22 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         };
 
         ret = ff_AMediaCodec_setAsyncNotifyCallback(s->codec, &cb, avctx);
+        if (ret < 0 && s->zero_copy) {
+            av_log(avctx, AV_LOG_ERROR, "Zero-copy needs Android 9\n");
+            goto bailout;
+        }
         if (ret < 0) {
             av_log(avctx, AV_LOG_WARNING,
                    "Try MediaCodec async mode failed, %s, switch to sync mode\n",
                    av_err2str(ret));
             mediacodec_uninit_async_state(avctx);
         }
+    }
+
+    if (s->zero_copy) {
+        ret = mediacodec_create_window(avctx);
+        if (ret < 0)
+            goto bailout;
     }
 
     ret = mediacodec_init_bsf(avctx);
@@ -732,6 +895,12 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         goto bailout;
     }
 
+    if (s->zero_copy) {
+        ret = start_collecting(avctx);
+        if (ret < 0)
+            goto bailout;
+    }
+
     ret = mediacodec_generate_extradata(avctx, format);
 
 bailout:
@@ -741,12 +910,13 @@ bailout:
 }
 
 static int mediacodec_get_output_index(AVCodecContext *avctx, ssize_t *index,
-                                       FFAMediaCodecBufferInfo *out_info)
+                                       FFAMediaCodecBufferInfo *out_info, uint8_t **data)
 {
     MediaCodecEncContext *s = avctx->priv_data;
     FFAMediaCodec *codec = s->codec;
     int64_t timeout_us = s->eof_sent ? OUTPUT_DEQUEUE_TIMEOUT_US : 0;
     MediaCodecAsyncOutput output = { .index = -1 };
+    int timeouts = 0;
     int ret;
 
     if (!s->async_mode) {
@@ -757,13 +927,21 @@ static int mediacodec_get_output_index(AVCodecContext *avctx, ssize_t *index,
     ff_mutex_lock(&s->output_mutex);
 
     while (!s->encode_status) {
-        if (av_fifo_read(s->async_output, &output, 1) >= 0)
+        if (av_fifo_read(s->zero_copy ? s->collected : s->async_output, &output, 1) >= 0)
             break;
 
         // Only wait after signalEndOfInputStream
-        if (s->eof_sent && !s->encode_status)
-            ff_cond_wait(&s->output_cond, &s->output_mutex);
-        else
+        if (s->eof_sent && !s->encode_status) {
+            const int64_t end = av_gettime() + 100000;
+            const struct timespec ts = { .tv_sec = end / 1000000, .tv_nsec = end % 1000000 * 1000 };
+
+            if (timeouts++ >= MAX_EOF_WAIT) {
+                av_log(avctx, AV_LOG_ERROR, "The encoder has stopped before the end of the stream\n");
+                s->encode_status = AVERROR_EXTERNAL;
+                break;
+            }
+            ff_cond_timedwait(&s->output_cond, &s->output_mutex, &ts);
+        } else
             break;
     }
 
@@ -774,10 +952,26 @@ static int mediacodec_get_output_index(AVCodecContext *avctx, ssize_t *index,
     if (output.index >= 0) {
         *index = output.index;
         *out_info = output.buf_info;
+        *data = output.data;
         return 0;
     }
 
     return ret ? ret : AVERROR(EAGAIN);
+}
+
+/* The codec never reports that it has dropped a frame */
+static int mediacodec_check_frame_count(AVCodecContext *avctx)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+
+    if (!s->zero_copy || s->nb_packets == s->nb_rendered)
+        return AVERROR_EOF;
+
+    av_log(avctx, AV_LOG_ERROR, "The encoder got %"PRId64" frames, but only %"PRId64
+           " came out of it\n", s->nb_rendered, s->nb_packets);
+    s->nb_rendered = s->nb_packets;     // report it once
+
+    return AVERROR_EXTERNAL;
 }
 
 static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
@@ -787,11 +981,15 @@ static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
     ssize_t index;
     FFAMediaCodecBufferInfo out_info = {0};
     uint8_t *out_buf;
+    uint8_t *data = NULL;
     size_t out_size = 0;
     int ret;
     int extradata_size = 0;
 
-    ret = mediacodec_get_output_index(avctx, &index, &out_info);
+    if (s->eos)
+        return AVERROR_EOF;
+
+    ret = mediacodec_get_output_index(avctx, &index, &out_info, &data);
     if (ret < 0)
         return ret;
 
@@ -811,10 +1009,13 @@ static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
     if (index < 0)
         return AVERROR_EXTERNAL;
 
-    if (out_info.flags & ff_AMediaCodec_getBufferFlagEndOfStream(codec))
-        return AVERROR_EOF;
+    if (out_info.flags & ff_AMediaCodec_getBufferFlagEndOfStream(codec)) {
+        av_free(data);
+        s->eos = s->zero_copy;
+        return mediacodec_check_frame_count(avctx);
+    }
 
-    out_buf = ff_AMediaCodec_getOutputBuffer(codec, index, &out_size);
+    out_buf = data ? data : ff_AMediaCodec_getOutputBuffer(codec, index, &out_size);
     if (!out_buf) {
         ret = AVERROR_EXTERNAL;
         goto bailout;
@@ -824,7 +1025,9 @@ static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
         if (avctx->codec_id == AV_CODEC_ID_AV1) {
             // Skip AV1CodecConfigurationRecord without configOBUs
             if (out_info.size <= 4) {
-                ff_AMediaCodec_releaseOutputBuffer(codec, index, false);
+                if (!data)
+                    ff_AMediaCodec_releaseOutputBuffer(codec, index, false);
+                av_free(data);
                 return mediacodec_receive(avctx, pkt);
             }
             out_info.size -= 4;
@@ -837,7 +1040,9 @@ static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
 
         s->extradata_size = out_info.size;
         memcpy(s->extradata, out_buf + out_info.offset, out_info.size);
-        ff_AMediaCodec_releaseOutputBuffer(codec, index, false);
+        if (!data)
+            ff_AMediaCodec_releaseOutputBuffer(codec, index, false);
+        av_free(data);
         // try immediately
         return mediacodec_receive(avctx, pkt);
     }
@@ -856,6 +1061,7 @@ static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
     ff_dts_gen_fill_pkt(avctx, &s->dts_gen, pkt);
     if (out_info.flags & ff_AMediaCodec_getBufferFlagKeyFrame(codec))
         pkt->flags |= AV_PKT_FLAG_KEY;
+    s->nb_packets++;
     ret = 0;
 
     av_log(avctx, AV_LOG_TRACE, "receive packet pts %" PRId64 " dts %" PRId64
@@ -863,7 +1069,9 @@ static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
            pkt->pts, pkt->dts, pkt->flags, extradata_size);
 
 bailout:
-    ff_AMediaCodec_releaseOutputBuffer(codec, index, false);
+    if (!data)
+        ff_AMediaCodec_releaseOutputBuffer(codec, index, false);
+    av_free(data);
     return ret;
 }
 
@@ -900,6 +1108,53 @@ static int mediacodec_get_input_index(AVCodecContext *avctx, ssize_t *index)
 }
 
 
+static int mediacodec_render(AVCodecContext *avctx, const AVFrame *frame)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    AVHWFramesContext *frames = (AVHWFramesContext *)avctx->hw_frames_ctx->data;
+    const AVMediaCodecFramesContext *hwctx = frames->hwctx;
+    int64_t timestamp;
+    int ret;
+
+    if (!frame->hw_frames_ctx || frame->hw_frames_ctx->data != avctx->hw_frames_ctx->data) {
+        av_log(avctx, AV_LOG_ERROR, "The source or the size of the frames has changed\n");
+        return AVERROR_INPUT_CHANGED;
+    }
+
+    if (!s->attached) {
+        ret = hwctx->attach(frames, s->window->native_window);
+        if (ret == AVERROR(EBUSY))
+            av_log(avctx, AV_LOG_ERROR, "These frames go to another encoder already. Zero-copy "
+                   "works with a single output, decode to memory for more.\n");
+        if (ret < 0)
+            return ret;
+        s->attached = 1;
+        av_log(avctx, AV_LOG_INFO, "Taking the pictures straight from the decoder (zero-copy)\n");
+    }
+
+    /* The codec does not say so if it cannot use the pictures */
+    if (!s->nb_packets && s->nb_rendered >= MAX_FRAMES_WITHOUT_OUTPUT) {
+        av_log(avctx, AV_LOG_ERROR, "No output after %"PRId64" frames\n", s->nb_rendered);
+        return AVERROR_EXTERNAL;
+    }
+
+    ff_dts_gen_record_pts(&s->dts_gen, frame->pts);
+    timestamp = av_rescale_q(frame->pts, avctx->time_base, AV_TIME_BASE_Q);
+    ret = hwctx->render(frames, frame, timestamp * 1000);
+    if (ret == AVERROR(EEXIST))
+        av_log(avctx, AV_LOG_ERROR, "The frame at %s s is a duplicate. With zero-copy every picture "
+               "can only be encoded once. Use -fps_mode vfr, or decode to memory.\n",
+               av_ts2timestr(frame->pts, &avctx->time_base));
+    else if (ret < 0)
+        av_log(avctx, AV_LOG_ERROR, "Cannot render the frame at %s s, %s\n",
+               av_ts2timestr(frame->pts, &avctx->time_base), av_err2str(ret));
+    if (ret < 0)
+        return ret;
+    s->nb_rendered++;
+
+    return 0;
+}
+
 static int mediacodec_send(AVCodecContext *avctx,
                            const AVFrame *frame) {
     MediaCodecEncContext *s = avctx->priv_data;
@@ -919,6 +1174,9 @@ static int mediacodec_send(AVCodecContext *avctx,
             s->eof_sent = 1;
             return ff_AMediaCodec_signalEndOfInputStream(codec);
         }
+
+        if (s->zero_copy)
+            return mediacodec_render(avctx, frame);
 
         ff_dts_gen_record_pts(&s->dts_gen, frame->pts);
         if (frame->data[3])
@@ -1089,7 +1347,7 @@ static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFo
 
     // Send dummy frame and receive a packet doesn't work in async mode
     if (s->async_mode || !s->extract_extradata) {
-        av_log(avctx, AV_LOG_WARNING,
+        av_log(avctx, s->zero_copy ? AV_LOG_VERBOSE : AV_LOG_WARNING,
                "Mediacodec encoder doesn't support AV_CODEC_FLAG_GLOBAL_HEADER. "
                "Use extract_extradata bsf when necessary.\n");
         return 0;
@@ -1139,6 +1397,8 @@ bailout:
 static av_cold int mediacodec_close(AVCodecContext *avctx)
 {
     MediaCodecEncContext *s = avctx->priv_data;
+
+    stop_collecting(avctx);
     if (s->codec) {
         ff_AMediaCodec_stop(s->codec);
         ff_AMediaCodec_delete(s->codec);
@@ -1167,6 +1427,7 @@ static av_cold void mediacodec_flush(AVCodecContext *avctx)
         av_bsf_flush(s->bsf);
     av_frame_unref(s->frame);
     ff_dts_gen_reset(&s->dts_gen);
+    stop_collecting(avctx);
 
     s->flush_error = ff_AMediaCodec_flush(s->codec);
     if (s->flush_error < 0) {
@@ -1175,6 +1436,7 @@ static av_cold void mediacodec_flush(AVCodecContext *avctx)
     }
 
     s->eof_sent = 0;
+    s->eos = 0;
 
     if (!s->async_mode)
         return;
@@ -1184,6 +1446,7 @@ static av_cold void mediacodec_flush(AVCodecContext *avctx)
 
     av_fifo_reset2(s->input_index);
     av_fifo_reset2(s->async_output);
+    s->nb_rendered = s->nb_packets = 0;
     s->encode_status = 0;
 
     ff_cond_signal(&s->output_cond);
@@ -1194,6 +1457,8 @@ static av_cold void mediacodec_flush(AVCodecContext *avctx)
 
     // MediaCodec delivers input buffers only after start().
     s->flush_error = ff_AMediaCodec_start(s->codec);
+    if (s->flush_error >= 0 && s->zero_copy)
+        s->flush_error = start_collecting(avctx);
     if (s->flush_error < 0)
         av_log(avctx, AV_LOG_ERROR,
                "Failed to resume MediaCodec after async flush\n");
@@ -1204,7 +1469,8 @@ static const AVCodecHWConfigInternal *const mediacodec_hw_configs[] = {
         .public          = {
             .pix_fmt     = AV_PIX_FMT_MEDIACODEC,
             .methods     = AV_CODEC_HW_CONFIG_METHOD_AD_HOC |
-                           AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX,
+                           AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX |
+                           AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX,
             .device_type = AV_HWDEVICE_TYPE_MEDIACODEC,
         },
         .hwaccel         = NULL,

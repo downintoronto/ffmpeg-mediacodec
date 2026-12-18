@@ -119,6 +119,11 @@ static void release_native_window(FFANativeWindow *window)
     window->libmedia = NULL;
 }
 
+void ff_mediacodec_surface_release_native(void *native_window)
+{
+    ANativeWindow_release(native_window);
+}
+
 void ff_mediacodec_surface_replace(FFANativeWindow *window, void *native_window)
 {
     ANativeWindow_acquire(native_window);
