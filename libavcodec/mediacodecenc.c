@@ -114,6 +114,7 @@ typedef struct MediaCodecEncContext {
 enum {
     COLOR_FormatYUV420Planar                              = 0x13,
     COLOR_FormatYUV420SemiPlanar                          = 0x15,
+    COLOR_FormatYUVP010                                   = 0x36,
     COLOR_FormatSurface                                   = 0x7F000789,
 };
 
@@ -123,13 +124,22 @@ static const struct {
 } color_formats[] = {
     { COLOR_FormatYUV420Planar,         AV_PIX_FMT_YUV420P },
     { COLOR_FormatYUV420SemiPlanar,     AV_PIX_FMT_NV12    },
+    { COLOR_FormatYUVP010,              AV_PIX_FMT_P010    },
     { COLOR_FormatSurface,              AV_PIX_FMT_MEDIACODEC },
 };
 
-static const enum AVPixelFormat avc_pix_fmts[] = {
+static const enum AVPixelFormat pix_fmts_8bit[] = {
     AV_PIX_FMT_MEDIACODEC,
     AV_PIX_FMT_YUV420P,
     AV_PIX_FMT_NV12,
+    AV_PIX_FMT_NONE
+};
+
+static const enum AVPixelFormat pix_fmts_10bit[] = {
+    AV_PIX_FMT_MEDIACODEC,
+    AV_PIX_FMT_YUV420P,
+    AV_PIX_FMT_NV12,
+    AV_PIX_FMT_P010,
     AV_PIX_FMT_NONE
 };
 
@@ -244,7 +254,7 @@ static void mediacodec_init_input_layout(AVCodecContext *avctx)
     FFAMediaFormat *format;
     int32_t stride = 0, slice_height = 0;
 
-    s->stride = s->width;
+    s->stride = s->width * (avctx->pix_fmt == AV_PIX_FMT_P010 ? 2 : 1);
     s->slice_height = s->height;
 
     format = ff_AMediaCodec_getInputFormat(s->codec);
@@ -432,6 +442,40 @@ static void mediacodec_set_qp_range(AVCodecContext *avctx,
         ff_AMediaFormat_setInt32(format, "video-qp-b-max", s->qp_b_max);
 }
 
+/* The profile has to match the bit depth of the input. If it does not, codecs
+ * accept every frame without an error and never output anything. */
+static int mediacodec_check_profile(AVCodecContext *avctx)
+{
+    const int is_10bit = avctx->pix_fmt == AV_PIX_FMT_P010;
+    int profile_10bit;
+
+    if (avctx->pix_fmt == AV_PIX_FMT_MEDIACODEC)
+        return 0;
+
+    switch (avctx->codec_id) {
+    case AV_CODEC_ID_HEVC: profile_10bit = AV_PROFILE_HEVC_MAIN_10; break;
+    case AV_CODEC_ID_VP9:  profile_10bit = AV_PROFILE_VP9_2;        break;
+    case AV_CODEC_ID_AV1:
+        /* One profile for both, the 10-bit variant is chosen by the bit depth */
+        avctx->bits_per_raw_sample = is_10bit ? 10 : 8;
+        return 0;
+    default:
+        return 0;
+    }
+
+    if (is_10bit && avctx->profile == AV_PROFILE_UNKNOWN)
+        avctx->profile = profile_10bit;
+
+    if (is_10bit != (avctx->profile == profile_10bit)) {
+        const char *name = avcodec_profile_name(avctx->codec_id, profile_10bit);
+        av_log(avctx, AV_LOG_ERROR, is_10bit ? "10-bit input needs the profile %s\n" :
+               "The profile %s needs 10-bit input, for example with -pix_fmt p010le\n", name);
+        return AVERROR(EINVAL);
+    }
+
+    return 0;
+}
+
 /* frame-rate and i-frame-interval are required to configure the codec */
 static void mediacodec_set_frame_rate(AVCodecContext *avctx, FFAMediaFormat *format)
 {
@@ -609,6 +653,9 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
 
     mediacodec_set_frame_rate(avctx, format);
 
+    ret = mediacodec_check_profile(avctx);
+    if (ret < 0)
+        goto bailout;
     ret = ff_AMediaCodecProfile_getProfileFromAVCodecContext(avctx);
     if (ret > 0) {
         av_log(avctx, AV_LOG_DEBUG, "set profile to 0x%x\n", ret);
@@ -1196,7 +1243,7 @@ static const AVClass name ## _mediacodec_class = {  \
     .version    = LIBAVUTIL_VERSION_INT,            \
 };                                                  \
 
-#define DECLARE_MEDIACODEC_ENCODER(short_name, long_name, codec_id)     \
+#define DECLARE_MEDIACODEC_ENCODER(short_name, long_name, codec_id, fmts) \
 MEDIACODEC_ENCODER_CLASS(short_name)                                    \
 const FFCodec ff_ ## short_name ## _mediacodec_encoder = {              \
     .p.name           = #short_name "_mediacodec",                      \
@@ -1207,7 +1254,7 @@ const FFCodec ff_ ## short_name ## _mediacodec_encoder = {              \
                         AV_CODEC_CAP_HARDWARE |                         \
                         AV_CODEC_CAP_ENCODER_FLUSH,                     \
     .priv_data_size   = sizeof(MediaCodecEncContext),                   \
-    CODEC_PIXFMTS_ARRAY(avc_pix_fmts),                                  \
+    CODEC_PIXFMTS_ARRAY(fmts),                                          \
     .color_ranges   = AVCOL_RANGE_MPEG | AVCOL_RANGE_JPEG,              \
     .defaults         = mediacodec_defaults,                            \
     .init             = mediacodec_init,                                \
@@ -1282,7 +1329,7 @@ static const AVOption h264_options[] = {
     { NULL, }
 };
 
-DECLARE_MEDIACODEC_ENCODER(h264, "H.264", AV_CODEC_ID_H264)
+DECLARE_MEDIACODEC_ENCODER(h264, "H.264", AV_CODEC_ID_H264, pix_fmts_8bit)
 
 #endif  // CONFIG_H264_MEDIACODEC_ENCODER
 
@@ -1380,7 +1427,7 @@ static const AVOption hevc_options[] = {
     { NULL, }
 };
 
-DECLARE_MEDIACODEC_ENCODER(hevc, "H.265", AV_CODEC_ID_HEVC)
+DECLARE_MEDIACODEC_ENCODER(hevc, "H.265", AV_CODEC_ID_HEVC, pix_fmts_10bit)
 
 #endif  // CONFIG_HEVC_MEDIACODEC_ENCODER
 
@@ -1408,7 +1455,7 @@ static const AVOption vp8_options[] = {
     { NULL, }
 };
 
-DECLARE_MEDIACODEC_ENCODER(vp8, "VP8", AV_CODEC_ID_VP8)
+DECLARE_MEDIACODEC_ENCODER(vp8, "VP8", AV_CODEC_ID_VP8, pix_fmts_8bit)
 
 #endif  // CONFIG_VP8_MEDIACODEC_ENCODER
 
@@ -1472,7 +1519,7 @@ static const AVOption vp9_options[] = {
     { NULL, }
 };
 
-DECLARE_MEDIACODEC_ENCODER(vp9, "VP9", AV_CODEC_ID_VP9)
+DECLARE_MEDIACODEC_ENCODER(vp9, "VP9", AV_CODEC_ID_VP9, pix_fmts_10bit)
 
 #endif  // CONFIG_VP9_MEDIACODEC_ENCODER
 
@@ -1521,7 +1568,7 @@ static const AVOption mpeg4_options[] = {
     { NULL, }
 };
 
-DECLARE_MEDIACODEC_ENCODER(mpeg4, "MPEG-4", AV_CODEC_ID_MPEG4)
+DECLARE_MEDIACODEC_ENCODER(mpeg4, "MPEG-4", AV_CODEC_ID_MPEG4, pix_fmts_8bit)
 
 #endif  // CONFIG_MPEG4_MEDIACODEC_ENCODER
 
@@ -1612,6 +1659,6 @@ static const AVOption av1_options[] = {
     { NULL, }
 };
 
-DECLARE_MEDIACODEC_ENCODER(av1, "AV1", AV_CODEC_ID_AV1)
+DECLARE_MEDIACODEC_ENCODER(av1, "AV1", AV_CODEC_ID_AV1, pix_fmts_10bit)
 
 #endif  // CONFIG_AV1_MEDIACODEC_ENCODER
