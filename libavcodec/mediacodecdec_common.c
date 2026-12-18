@@ -550,6 +550,26 @@ static int mediacodec_wrap_sw_buffer(AVCodecContext *avctx,
     }                                                                                  \
 } while (0)                                                                            \
 
+/* Without a color description in the stream, MediaCodec does not say so but
+ * reports a guess based on the resolution. Several AVCodecContext values also
+ * share one MediaFormat value. So keep what the stream says, and only replace
+ * it if the codec reports something that contradicts it. */
+#define UPDATE_COLOR(field, type, name, value) do {                             \
+    int current = ff_AMediaFormat ## type ## _from_ ## name(avctx->field);      \
+    if (value && current && value != current &&                                 \
+        ff_AMediaFormat ## type ## _to_ ## name(value))                         \
+        avctx->field = ff_AMediaFormat ## type ## _to_ ## name(value);          \
+} while (0)
+
+static void mediacodec_dec_update_color(AVCodecContext *avctx, int range,
+                                        int standard, int transfer)
+{
+    UPDATE_COLOR(color_range,     ColorRange,    AVColorRange,     range);
+    UPDATE_COLOR(colorspace,      ColorStandard, AVColorSpace,     standard);
+    UPDATE_COLOR(color_primaries, ColorStandard, AVColorPrimaries, standard);
+    UPDATE_COLOR(color_trc,       ColorTransfer, AVColorTransfer,  transfer);
+}
+
 static int mediacodec_dec_parse_video_format(AVCodecContext *avctx, MediaCodecDecContext *s)
 {
     int ret = 0;
@@ -645,19 +665,10 @@ static int mediacodec_dec_parse_video_format(AVCodecContext *avctx, MediaCodecDe
         ff_set_sar(avctx, sar);
     }
 
-    AMEDIAFORMAT_GET_INT32(color_range, "color-range", 0);
-    if (color_range)
-        avctx->color_range = ff_AMediaFormatColorRange_to_AVColorRange(color_range);
-
+    AMEDIAFORMAT_GET_INT32(color_range,    "color-range",    0);
     AMEDIAFORMAT_GET_INT32(color_standard, "color-standard", 0);
-    if (color_standard) {
-        avctx->colorspace = ff_AMediaFormatColorStandard_to_AVColorSpace(color_standard);
-        avctx->color_primaries = ff_AMediaFormatColorStandard_to_AVColorPrimaries(color_standard);
-    }
-
     AMEDIAFORMAT_GET_INT32(color_transfer, "color-transfer", 0);
-    if (color_transfer)
-        avctx->color_trc = ff_AMediaFormatColorTransfer_to_AVColorTransfer(color_transfer);
+    mediacodec_dec_update_color(avctx, color_range, color_standard, color_transfer);
 
     av_log(avctx, AV_LOG_INFO,
         "Output crop parameters top=%d bottom=%d left=%d right=%d, "

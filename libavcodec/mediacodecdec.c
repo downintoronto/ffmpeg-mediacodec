@@ -128,6 +128,29 @@ done:
 }
 #endif
 
+#if CONFIG_H264_MEDIACODEC_DECODER || CONFIG_HEVC_MEDIACODEC_DECODER
+/* The codec's own report cannot be trusted for this, see
+ * mediacodec_dec_update_color(). Container values have priority. */
+static void set_color_from_vui(AVCodecContext *avctx, const H2645VUI *vui)
+{
+    if (!vui->video_signal_type_present_flag)
+        return;
+
+    if (avctx->color_range == AVCOL_RANGE_UNSPECIFIED)
+        avctx->color_range = vui->video_full_range_flag ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+
+    if (!vui->colour_description_present_flag)
+        return;
+
+    if (avctx->color_primaries == AVCOL_PRI_UNSPECIFIED)
+        avctx->color_primaries = vui->colour_primaries;
+    if (avctx->color_trc == AVCOL_TRC_UNSPECIFIED)
+        avctx->color_trc = vui->transfer_characteristics;
+    if (avctx->colorspace == AVCOL_SPC_UNSPECIFIED)
+        avctx->colorspace = vui->matrix_coeffs;
+}
+#endif
+
 #if CONFIG_H264_MEDIACODEC_DECODER
 static int h264_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
 {
@@ -169,6 +192,7 @@ static int h264_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
 
         avctx->profile = ff_h264_get_profile(sps);
         avctx->level = sps->level_idc;
+        set_color_from_vui(avctx, &sps->vui);
 
         if ((ret = h2645_ps_to_nalu(sps->data, sps->data_size, &data, &data_size)) < 0) {
             goto done;
@@ -254,6 +278,7 @@ static int hevc_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
 
         avctx->profile = sps->ptl.general_ptl.profile_idc;
         avctx->level   = sps->ptl.general_ptl.level_idc;
+        set_color_from_vui(avctx, &sps->vui.common);
 
         if ((ret = h2645_ps_to_nalu(vps->data, vps->data_size, &vps_data, &vps_data_size)) < 0 ||
             (ret = h2645_ps_to_nalu(sps->data, sps->data_size, &sps_data, &sps_data_size)) < 0 ||
