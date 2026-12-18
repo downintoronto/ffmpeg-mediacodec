@@ -945,6 +945,10 @@ static int zero_copy_init_frames_ctx(AVCodecContext *avctx, MediaCodecDecContext
     hwctx = frames->hwctx;
     hwctx->attach = zero_copy_attach;
     hwctx->render = zero_copy_render;
+    hwctx->buffer_width  = s->width;
+    hwctx->buffer_height = s->height;
+    hwctx->crop_left     = s->crop_left;
+    hwctx->crop_top      = s->crop_top;
 
     ret = av_hwframe_ctx_init(ref);
     if (ret < 0) {

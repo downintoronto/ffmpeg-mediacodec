@@ -95,6 +95,39 @@ typedef struct AVMediaCodecFramesContext {
      *         another negative error code
      */
     int (*render)(AVHWFramesContext *ctx, const AVFrame *frame, int64_t timestamp);
+
+    /**
+     * The size of the buffers that are rendered, and where in them the picture
+     * starts. They can be larger than the picture, usually with padding to the right
+     * and below it. Anything that uses the window without a transformation can
+     * ignore this, Android passes the crop along with each buffer. 0 if unknown.
+     */
+    int buffer_width;
+    int buffer_height;
+    int crop_left;
+    int crop_top;
+
+    /**
+     * The size of the pictures as they are rendered, or 0 if it is the size of
+     * the frames context.
+     *
+     * Otherwise whoever uses the window has to turn these pictures into what the
+     * frames context describes, or refuse the frames. First scale them to the size
+     * of the frames context, with width and height swapped if rotation is 90 or
+     * 270, then apply hflip, then rotation.
+     */
+    int picture_width;
+    int picture_height;
+
+    /**
+     * Flip the pictures horizontally, before the rotation.
+     */
+    int hflip;
+
+    /**
+     * Rotate the pictures clockwise, by 0, 90, 180 or 270 degrees.
+     */
+    int rotation;
 } AVMediaCodecFramesContext;
 
 #endif /* AVUTIL_HWCONTEXT_MEDIACODEC_H */
