@@ -34,9 +34,11 @@
 #include "avcodec.h"
 #include "mediacodec_wrapper.h"
 
+/* Shared by the decoder and its surface frames, which can outlive the decoder.
+ * Do not store the AVCodecContext in here: it may be gone when the last frames
+ * are rendered or released, possibly on another thread. */
 typedef struct MediaCodecDecContext {
 
-    AVCodecContext *avctx;
     atomic_int refcount;
     atomic_int hw_buffer_count;
 
