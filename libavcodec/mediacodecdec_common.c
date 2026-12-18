@@ -86,6 +86,8 @@
 #define INPUT_DEQUEUE_TIMEOUT_US 8000
 #define OUTPUT_DEQUEUE_TIMEOUT_US 8000
 #define OUTPUT_DEQUEUE_BLOCK_TIMEOUT_US 1000000
+/* Number of blocking timeouts in a row after which a draining codec is given up */
+#define DRAIN_MAX_TIMEOUTS 10
 
 enum {
     ENCODING_PCM_16BIT        = 0x00000002,
@@ -998,8 +1000,8 @@ int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
     return offset;
 }
 
-int ff_mediacodec_dec_receive(AVCodecContext *avctx, MediaCodecDecContext *s,
-                              AVFrame *frame, bool wait)
+static int mediacodec_dec_receive_output(AVCodecContext *avctx, MediaCodecDecContext *s,
+                                         AVFrame *frame, bool wait, bool *timed_out)
 {
     int ret;
     uint8_t *data;
@@ -1108,10 +1110,11 @@ int ff_mediacodec_dec_receive(AVCodecContext *avctx, MediaCodecDecContext *s,
     } else if (ff_AMediaCodec_infoOutputBuffersChanged(codec, index)) {
         ff_AMediaCodec_cleanOutputBuffers(codec);
     } else if (ff_AMediaCodec_infoTryAgainLater(codec, index)) {
+        *timed_out = true;
         if (s->draining) {
-            av_log(avctx, AV_LOG_ERROR, "Failed to dequeue output buffer within %" PRIi64 "ms "
-                                        "while draining remaining frames, output will probably lack frames\n",
-                                        output_dequeue_timeout_us / 1000);
+            av_log(avctx, AV_LOG_VERBOSE, "No output buffer within %" PRIi64 "ms "
+                                          "while draining remaining frames\n",
+                                          output_dequeue_timeout_us / 1000);
         } else {
             av_log(avctx, AV_LOG_TRACE, "No output buffer available, try again later\n");
         }
@@ -1123,6 +1126,33 @@ int ff_mediacodec_dec_receive(AVCodecContext *avctx, MediaCodecDecContext *s,
     if (s->draining && s->eos)
         return AVERROR_EOF;
     return AVERROR(EAGAIN);
+}
+
+int ff_mediacodec_dec_receive(AVCodecContext *avctx, MediaCodecDecContext *s,
+                              AVFrame *frame, bool wait)
+{
+    int timeouts = 0;
+    int ret;
+
+    /* Once draining has started the caller has no input left to send, so it
+     * must get a frame, the end of the stream or an error, but never EAGAIN.
+     * A change of the output format is neither, and with a very short stream
+     * the codec signals it after the end of the input. */
+    do {
+        bool timed_out = false;
+
+        ret = mediacodec_dec_receive_output(avctx, s, frame, wait, &timed_out);
+        timeouts = timed_out ? timeouts + 1 : 0;
+    } while (ret == AVERROR(EAGAIN) && s->draining && timeouts < DRAIN_MAX_TIMEOUTS);
+
+    if (ret == AVERROR(EAGAIN) && s->draining) {
+        av_log(avctx, AV_LOG_ERROR, "%s stopped producing output before the end "
+               "of the stream, the remaining frames are lost\n", s->codec_name);
+        s->eos = 1;
+        return AVERROR_EXTERNAL;
+    }
+
+    return ret;
 }
 
 /*
