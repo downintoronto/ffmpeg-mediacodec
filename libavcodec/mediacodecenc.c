@@ -407,7 +407,7 @@ static void mediacodec_uninit_async_state(AVCodecContext *avctx)
     s->async_mode = 0;
 }
 
-static int mediacodec_generate_extradata(AVCodecContext *avctx);
+static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFormat *format);
 
 static void mediacodec_set_qp_range(AVCodecContext *avctx,
                                     FFAMediaFormat *format)
@@ -732,7 +732,7 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         goto bailout;
     }
 
-    ret = mediacodec_generate_extradata(avctx);
+    ret = mediacodec_generate_extradata(avctx, format);
 
 bailout:
     if (format)
@@ -1059,7 +1059,24 @@ static int mediacodec_receive_dummy_pkt(AVCodecContext *avctx, AVPacket *pkt)
     return ret;
 }
 
-static int mediacodec_generate_extradata(AVCodecContext *avctx)
+/* Set the codec up again from scratch, with the format it was configured with */
+static int mediacodec_restart(AVCodecContext *avctx, const FFAMediaFormat *format)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    int ret = ff_AMediaCodec_stop(s->codec);
+
+    if (ret >= 0)
+        ret = ff_AMediaCodec_configure(s->codec, format, s->window, NULL,
+                                       ff_AMediaCodec_getConfigureFlagEncode(s->codec));
+    if (ret >= 0)
+        ret = ff_AMediaCodec_start(s->codec);
+    if (ret < 0)
+        av_log(avctx, AV_LOG_ERROR, "Failed to restart MediaCodec, %s\n", av_err2str(ret));
+
+    return ret;
+}
+
+static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFormat *format)
 {
     MediaCodecEncContext *s = avctx->priv_data;
     AVPacket *pkt = NULL;
@@ -1103,8 +1120,15 @@ static int mediacodec_generate_extradata(AVCodecContext *avctx)
 
 bailout:
     if (s->eof_sent) {
+        int err;
+
         s->eof_sent = 0;
-        ff_AMediaCodec_flush(s->codec);
+        /* A flush would be enough according to the documentation, but with
+         * B-frames, encoders lose track of their references after it: from
+         * the second keyframe on, frames refer to some that do not exist. */
+        err = mediacodec_restart(avctx, format);
+        if (ret >= 0)
+            ret = err;
         ff_dts_gen_reset(&s->dts_gen);
     }
     av_bsf_flush(s->bsf);
