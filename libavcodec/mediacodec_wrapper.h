@@ -187,6 +187,7 @@ typedef struct FFAMediaCodecOnAsyncNotifyCallback {
                                    int32_t index,
                                    FFAMediaCodecBufferInfo *buffer_info);
 
+    /* The callback takes ownership of the format. */
     void (*onAsyncFormatChanged)(FFAMediaCodec *codec, void *userdata,
                                  FFAMediaFormat *format);
 

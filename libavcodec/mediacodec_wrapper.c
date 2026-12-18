@@ -2583,7 +2583,6 @@ static void mediacodec_ndk_onFormatChanged(AMediaCodec *impl, void *userdata,
 
     codec->async_cb.onAsyncFormatChanged(&codec->api, codec->async_userdata,
                                          media_format);
-    ff_AMediaFormat_delete(media_format);
 }
 
 static void mediacodec_ndk_onError(AMediaCodec *impl, void *userdata,

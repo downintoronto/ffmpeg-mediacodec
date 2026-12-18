@@ -326,6 +326,7 @@ static void on_format_changed(FFAMediaCodec *codec, void *userdata,
                               FFAMediaFormat *format)
 {
     mediacodec_dump_format(userdata, format);
+    ff_AMediaFormat_delete(format);
 }
 
 static int mediacodec_init_async_state(AVCodecContext *avctx)
