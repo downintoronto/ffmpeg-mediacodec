@@ -29211,6 +29211,86 @@ __kernel void blend_images(__write_only image2d_t dst,
 
 @c man end OPENCL VIDEO FILTERS
 
+@chapter MediaCodec Video Filters
+@c man begin MEDIACODEC VIDEO FILTERS
+
+Below is a description of the currently available MediaCodec video filters.
+
+To enable compilation of these filters you need to configure FFmpeg with
+@code{--enable-mediacodec}.
+
+These filters do not process any picture. They tell the MediaCodec encoder at the
+end of the filter chain what to do, and it does that while encoding. So they cost
+next to nothing, but they need frames that a MediaCodec decoder passes on without
+copying them to memory, and an encoder with these abilities, such as the ones of
+Qualcomm. Encoding fails right at the start if the encoder cannot do it.
+
+With @command{ffmpeg}, set the option @option{zero_copy} of the decoder to 1.
+
+@anchor{scale_mediacodec}
+@section scale_mediacodec
+
+Scale the video down.
+
+It accepts the following parameters:
+
+@table @option
+@item w
+@item h
+Set the output video dimension expression. Default value is the input dimension.
+The result is rounded up to even numbers.
+
+Allows for the same expressions as the @ref{scale} filter.
+
+@item force_original_aspect_ratio
+@item force_divisible_by
+@item reset_sar
+Work the same as the identical @ref{scale} filter options, except that
+@option{force_divisible_by} is 2 by default.
+@end table
+
+The size cannot be increased. Encoders also have a limit for how far they can scale
+down, often a factor of 8, and some of them fail with a few odd sizes.
+
+@subsection Examples
+
+@itemize
+@item
+Encode 4K video in 1080p, without any picture in memory:
+@example
+ffmpeg -zero_copy 1 -c:v hevc_mediacodec -i INPUT -vf scale_mediacodec=1920:1080 -c:v hevc_mediacodec -b:v 5M OUTPUT
+@end example
+
+@item
+Scale to a height of 720 and keep the aspect ratio:
+@example
+scale_mediacodec=-2:720
+@end example
+@end itemize
+
+@section transpose_mediacodec
+
+Rotate or flip the video.
+
+It accepts the following parameters:
+
+@table @option
+@item dir
+@item passthrough
+Work the same as the identical @ref{transpose} filter options. @option{dir} also
+accepts @samp{reversal}, @samp{hflip} and @samp{vflip}, to rotate by a half-turn,
+to flip horizontally and to flip vertically.
+@end table
+
+Encoders may need a width and height that are divisible by 8 for this.
+
+It can be combined with @code{scale_mediacodec}, in any order:
+@example
+ffmpeg -zero_copy 1 -c:v hevc_mediacodec -i INPUT -vf transpose_mediacodec=clock,scale_mediacodec=1080:1920 -c:v hevc_mediacodec -b:v 5M OUTPUT
+@end example
+
+@c man end MEDIACODEC VIDEO FILTERS
+
 @chapter VAAPI Video Filters
 @c man begin VAAPI VIDEO FILTERS
 
