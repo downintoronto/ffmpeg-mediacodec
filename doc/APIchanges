@@ -2,6 +2,9 @@ The last version increases of all libraries were on 2026-06-23.
 
 API changes, most recent first:
 
+2026-12-xx - xxxxxxxxxx - lavu 61.20.100 - hwcontext_mediacodec.h
+  Add AVMediaCodecFramesContext.
+
 -------- 8< --------- FFmpeg 9.1 was cut here -------- 8< ---------
 
 2026-10-23 - ad74ac4cee9 - lavc 63.23.102 - avcodec.h

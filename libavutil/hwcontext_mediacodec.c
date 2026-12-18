@@ -109,6 +109,7 @@ const HWContextType ff_hwcontext_type_mediacodec = {
     .name                 = "mediacodec",
 
     .device_hwctx_size    = sizeof(MediaCodecDeviceContext),
+    .frames_hwctx_size    = sizeof(AVMediaCodecFramesContext),
 
     .device_create        = mc_device_create,
     .device_init          = mc_device_init,

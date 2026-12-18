@@ -19,6 +19,11 @@
 #ifndef AVUTIL_HWCONTEXT_MEDIACODEC_H
 #define AVUTIL_HWCONTEXT_MEDIACODEC_H
 
+#include <stdint.h>
+
+#include "frame.h"
+#include "hwcontext.h"
+
 /**
  * MediaCodec details.
  *
@@ -57,5 +62,39 @@ typedef struct AVMediaCodecDeviceContext {
      */
     int create_window;
 } AVMediaCodecDeviceContext;
+
+/**
+ * Access to the pictures of MediaCodec frames.
+ *
+ * These frames are not pictures in memory. Their producer, usually a decoder,
+ * holds each picture until it is rendered into an Android window, which can be
+ * done once.
+ *
+ * Allocated as AVHWFramesContext.hwctx. The producer sets the callbacks before
+ * av_hwframe_ctx_init(). They can be called from any thread, as long as the
+ * caller holds a reference to the frames context. They are NULL if the producer
+ * renders into the window of its device context.
+ */
+typedef struct AVMediaCodecFramesContext {
+    /**
+     * Choose the window that all frames are rendered into. This has to be done
+     * once, before the first frame is rendered, and may take a moment.
+     *
+     * @param native_window ANativeWindow, for example the input surface of an
+     *                      encoder. The producer keeps its own reference.
+     * @return 0 on success, AVERROR(EBUSY) if there is a window already, or
+     *         another negative error code
+     */
+    int (*attach)(AVHWFramesContext *ctx, void *native_window);
+
+    /**
+     * Render a frame into the window.
+     *
+     * @param timestamp timestamp for the consumer of the window, in nanoseconds
+     * @return 0 on success, AVERROR(EEXIST) if the frame was rendered before, or
+     *         another negative error code
+     */
+    int (*render)(AVHWFramesContext *ctx, const AVFrame *frame, int64_t timestamp);
+} AVMediaCodecFramesContext;
 
 #endif /* AVUTIL_HWCONTEXT_MEDIACODEC_H */
