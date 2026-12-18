@@ -43,6 +43,8 @@ typedef struct MediaCodecDecContext {
     atomic_int hw_buffer_count;
 
     char *codec_name;
+    /* Codec asked for by the user, only valid while initializing */
+    const char *requested_name;
 
     FFAMediaCodec *codec;
     FFAMediaFormat *format;

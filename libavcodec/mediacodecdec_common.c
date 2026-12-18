@@ -24,6 +24,7 @@
 #include <sys/types.h>
 
 #include "libavutil/avassert.h"
+#include "libavutil/avstring.h"
 #include "libavutil/common.h"
 #include "libavutil/hwcontext_mediacodec.h"
 #include "libavutil/mem.h"
@@ -801,8 +802,12 @@ static int mediacodec_dec_get_video_codec(AVCodecContext *avctx, MediaCodecDecCo
         av_log(avctx, AV_LOG_WARNING, "Unsupported or unknown profile\n");
     }
 
-    /* The codec list is only available through Java */
-    if (!s->use_ndk_codec || av_jni_get_java_vm(avctx)) {
+    if (s->requested_name) {
+        s->codec_name = av_strdup(s->requested_name);
+        if (!s->codec_name)
+            return AVERROR(ENOMEM);
+    } else if (!s->use_ndk_codec || av_jni_get_java_vm(avctx)) {
+        /* The codec list is only available through Java */
         s->codec_name = ff_AMediaCodecList_getCodecNameByType(mime, profile, 0, avctx);
         if (!s->codec_name && (avctx->hwaccel_flags & AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH)) {
             profile = -1;
@@ -832,9 +837,16 @@ static int mediacodec_dec_get_video_codec(AVCodecContext *avctx, MediaCodecDecCo
         }
     }
     if (!s->codec) {
-        av_log(avctx, AV_LOG_ERROR, "Failed to create media decoder for type %s and name %s\n", mime, s->codec_name);
+        av_log(avctx, AV_LOG_ERROR, "Failed to create media decoder for type %s and name %s\n",
+               mime, s->codec_name ? s->codec_name : "(any)");
         return AVERROR_EXTERNAL;
     }
+
+    if (!s->codec_name)
+        return AVERROR(ENOMEM);
+    if (av_strstart(s->codec_name, "c2.android.", NULL) ||
+        av_strstart(s->codec_name, "OMX.google.", NULL))
+        av_log(avctx, AV_LOG_WARNING, "%s is a software decoder\n", s->codec_name);
 
     return 0;
 }

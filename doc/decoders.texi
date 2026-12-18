@@ -224,6 +224,24 @@ Force to use a specific number of threads
 
 @end table
 
+@section MediaCodec Decoders
+
+Wrappers for the decoders of Android devices, named @code{h264_mediacodec},
+@code{hevc_mediacodec} and so on.
+
+@subsection Options
+
+@table @option
+@item ndk_codec @var{boolean}
+Use the NDK-based MediaCodec API instead of the Java API. Enabled by default
+if @code{av_jni_get_java_vm()} returns NULL.
+
+@item codec_name @var{string}
+Use the codec with this name, for example @code{c2.qti.hevc.decoder.low_latency}.
+By default the system chooses, which normally means the first hardware decoder.
+The name of the codec in use is printed when the decoder starts.
+@end table
+
 @section QSV Decoders
 
 The family of Intel QuickSync Video decoders (VC1, MPEG-2, H.264, HEVC,
