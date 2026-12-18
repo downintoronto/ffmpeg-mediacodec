@@ -58,6 +58,12 @@
 #define KEY_BITRATE_BOOST "vendor.qti-ext-enc-bitrate-boost-margin.value"
 #define KEY_CHROMA_OFFSET "vendor.qti-ext-enc-chroma-qp-offset.value"
 #define CHROMA_QP_OFFSET_DEFAULT -13  // leave it to the codec
+/* They can also scale their input down, rotate and flip it */
+#define KEY_SCALE_WIDTH  "vendor.qti-ext-down-scalar.output-width"
+#define KEY_SCALE_HEIGHT "vendor.qti-ext-down-scalar.output-height"
+#define KEY_MAX_SCALE    "vendor.qti-ext-enc-caps-preprocess.max-downscale-factor"
+#define KEY_ROTATE       "vendor.qti-ext-enc-preprocess-rotate.angle"
+#define KEY_FLIP         "vendor.qti-ext-enc-preprocess-mirror.flip"
 
 enum BitrateMode {
     /* Constant quality mode */
@@ -68,6 +74,12 @@ enum BitrateMode {
     BITRATE_MODE_CBR = 2,
     /* Constant bitrate mode with frame drops */
     BITRATE_MODE_CBR_FD = 3,
+};
+
+/* Values of KEY_FLIP */
+enum {
+    FLIP_VERTICAL   = 1,
+    FLIP_HORIZONTAL = 2,
 };
 
 typedef struct MediaCodecAsyncOutput {
@@ -90,8 +102,21 @@ typedef struct MediaCodecEncContext {
     int64_t nb_rendered;
     int64_t nb_packets;
 
+    /* What the codec is configured with. The size of the output, unless it
+     * transforms the pictures or the size had to be aligned. */
     int width;
     int height;
+    /* Size of the pictures that go into the codec */
+    int in_width;
+    int in_height;
+    /* What the codec does to them: a rotation, then a flip */
+    int scale_width;    // 0 without scaling
+    int scale_height;
+    int rotation;
+    int flip;           // FLIP_*
+    /* Where the picture starts inside the coded one */
+    int shift_x;
+    int shift_y;
     /* Layout of the input buffers, the stride in bytes */
     int stride;
     int slice_height;
@@ -230,10 +255,25 @@ static int mediacodec_init_bsf(AVCodecContext *avctx)
     char opts[256] = {0};
     char str[320] = {0};
     int ret;
-    int crop_right = s->width - avctx->width;
-    int crop_bottom = s->height - avctx->height;
+    int crop_left   = s->shift_x;
+    int crop_top    = s->shift_y;
+    int crop_right  = s->width  - s->in_width;
+    int crop_bottom = s->height - s->in_height;
 
-    if (metadata_bsf && (crop_right || crop_bottom)) {
+    if (crop_left || crop_top) {
+        crop_right  = FFALIGN(avctx->width,  16) - avctx->width  - crop_left;
+        crop_bottom = FFALIGN(avctx->height, 16) - avctx->height - crop_top;
+    }
+
+    if (avctx->codec_id == AV_CODEC_ID_H264 && (crop_right < 0 || crop_bottom < 0)) {
+        av_log(avctx, AV_LOG_ERROR, "The encoder would cut off a part of the picture, because it "
+               "rotates the padding of the source as well. Scale it a little to avoid that\n");
+        return AVERROR(ENOSYS);
+    }
+
+    if (metadata_bsf && (crop_left || crop_top))
+        av_strlcatf(opts, sizeof(opts), "crop_left=%d:crop_top=%d:", crop_left, crop_top);
+    if (metadata_bsf && (crop_left || crop_top || crop_right || crop_bottom)) {
         if (avctx->codec_id == AV_CODEC_ID_H264)
             av_strlcatf(opts, sizeof(opts), "crop_right=%d:crop_bottom=%d:",
                         crop_right, crop_bottom);
@@ -333,14 +373,14 @@ static int copy_frame_to_buffer(AVCodecContext *avctx, const AVFrame *frame,
     }
 
     /* The rows below the picture may be missing after the last plane */
-    if (size < luma_size + luma_size / 2 - (size_t)s->stride * ((s->slice_height - avctx->height) / 2)) {
+    if (size < luma_size + luma_size / 2 - (size_t)s->stride * ((s->slice_height - s->in_height) / 2)) {
         av_log(avctx, AV_LOG_ERROR, "The input buffer is too small: %zu bytes for stride %d, %d rows\n",
                size, s->stride, s->slice_height);
         return AVERROR_EXTERNAL;
     }
 
     av_image_copy2(dst_data, dst_linesize, frame->data, frame->linesize,
-                   avctx->pix_fmt, avctx->width, avctx->height);
+                   avctx->pix_fmt, s->in_width, s->in_height);
 
     return 0;
 }
@@ -706,6 +746,141 @@ static const AVMediaCodecFramesContext *get_frames_hwctx(AVCodecContext *avctx)
     return hwctx->attach && hwctx->render ? hwctx : NULL;
 }
 
+/* Find out what has to be done to the pictures on their way into the stream */
+static void mediacodec_init_transform(AVCodecContext *avctx)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    const AVMediaCodecFramesContext *hwctx = get_frames_hwctx(avctx);
+    int width = avctx->width, height = avctx->height;
+
+    /* The helper got all of this from the encoder that it helps */
+    if (s->is_helper)
+        return;
+
+    s->in_width  = avctx->width;
+    s->in_height = avctx->height;
+    if (!hwctx || !hwctx->picture_width || !hwctx->picture_height)
+        return;
+
+    s->in_width  = hwctx->picture_width;
+    s->in_height = hwctx->picture_height;
+    /* The codec flips after the rotation, not before */
+    s->rotation  = hwctx->hflip ? (360 - hwctx->rotation) % 360 : hwctx->rotation;
+    s->flip      = hwctx->hflip ? FLIP_HORIZONTAL : 0;
+
+    if (s->rotation % 180)
+        FFSWAP(int, width, height);
+    if (width != s->in_width || height != s->in_height) {
+        s->scale_width  = width;
+        s->scale_height = height;
+    } else if ((s->rotation || s->flip) && hwctx->buffer_width) {
+        /* Without scaling, the codec rotates and flips the whole buffer with the
+         * padding around the picture, usually to the right and below. If that gets
+         * to the left or above, an equal part of the picture is out of sight. It is
+         * still in the stream though, only the crop window is wrong. */
+        int left   = hwctx->crop_left;
+        int top    = hwctx->crop_top;
+        int right  = hwctx->buffer_width  - s->in_width  - left;
+        int bottom = hwctx->buffer_height - s->in_height - top;
+
+        for (int i = 0; i < s->rotation; i += 90) {
+            const int tmp = left;
+            left   = bottom;
+            bottom = right;
+            right  = top;
+            top    = tmp;
+        }
+        s->shift_x = FFMAX(s->flip ? right : left, 0);
+        s->shift_y = FFMAX(top, 0);
+    }
+}
+
+static void mediacodec_set_transform(AVCodecContext *avctx, FFAMediaFormat *format)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+
+    if (s->scale_width) {
+        ff_AMediaFormat_setInt32(format, KEY_SCALE_WIDTH,  s->scale_width);
+        ff_AMediaFormat_setInt32(format, KEY_SCALE_HEIGHT, s->scale_height);
+        /* Codecs only report keys that were set */
+        ff_AMediaFormat_setInt32(format, KEY_MAX_SCALE, 1);
+    }
+    if (s->rotation)
+        ff_AMediaFormat_setInt32(format, KEY_ROTATE, s->rotation);
+    if (s->flip)
+        ff_AMediaFormat_setInt32(format, KEY_FLIP, s->flip);
+}
+
+/* Codecs ignore keys that they do not know. The ones they do know are in their
+ * input or output format after configure(). */
+static int mediacodec_find_key(FFAMediaCodec *codec, const char *key, int32_t *value)
+{
+    FFAMediaFormat *(*const get[])(FFAMediaCodec *) = {
+        ff_AMediaCodec_getOutputFormat, ff_AMediaCodec_getInputFormat
+    };
+    int found = 0;
+
+    for (int i = 0; i < FF_ARRAY_ELEMS(get) && !found; i++) {
+        FFAMediaFormat *format = get[i](codec);
+        if (!format)
+            continue;
+        found = ff_AMediaFormat_getInt32(format, key, value);
+        ff_AMediaFormat_delete(format);
+    }
+
+    return found;
+}
+
+static int mediacodec_check_transform(AVCodecContext *avctx)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    int32_t value, max_scale = 0;
+
+    if (s->scale_width &&
+        (!mediacodec_find_key(s->codec, KEY_SCALE_WIDTH,  &value) || value != s->scale_width ||
+         !mediacodec_find_key(s->codec, KEY_SCALE_HEIGHT, &value) || value != s->scale_height)) {
+        av_log(avctx, AV_LOG_ERROR, "This encoder cannot scale. Decode to memory and use the "
+               "filter scale instead.\n");
+        return AVERROR(ENOSYS);
+    }
+    if ((s->rotation && (!mediacodec_find_key(s->codec, KEY_ROTATE, &value) || value != s->rotation)) ||
+        (s->flip     && (!mediacodec_find_key(s->codec, KEY_FLIP,   &value) || value != s->flip))) {
+        av_log(avctx, AV_LOG_ERROR, "This encoder cannot rotate. Decode to memory and use the "
+               "filter transpose instead.\n");
+        return AVERROR(ENOSYS);
+    }
+
+    if (s->rotation || s->flip) {
+        const int width  = s->scale_width  ? s->scale_width  : s->in_width;
+        const int height = s->scale_height ? s->scale_height : s->in_height;
+
+        /* It would accept them and stop working at the first frame */
+        if (width % 8 || height % 8) {
+            av_log(avctx, AV_LOG_ERROR, "This encoder can only rotate and flip if the width and "
+                   "height are divisible by 8. Scale to %dx%d as well\n",
+                   avctx->width & ~7, avctx->height & ~7);
+            return AVERROR(EINVAL);
+        }
+    }
+
+    if (s->scale_width && mediacodec_find_key(s->codec, KEY_MAX_SCALE, &max_scale) && max_scale > 1 &&
+        (s->scale_width  * (int64_t)max_scale < s->in_width ||
+         s->scale_height * (int64_t)max_scale < s->in_height)) {
+        av_log(avctx, AV_LOG_ERROR, "This encoder can scale down by a factor of %d, so %dx%d to at "
+               "least %dx%d\n", max_scale, s->in_width, s->in_height,
+               FFALIGN((s->in_width  + max_scale - 1) / max_scale, 2),
+               FFALIGN((s->in_height + max_scale - 1) / max_scale, 2));
+        return AVERROR(EINVAL);
+    }
+
+    if (s->scale_width || s->rotation || s->flip)
+        av_log(avctx, AV_LOG_VERBOSE, "The encoder turns %dx%d into %dx%d, rotation %d%s\n",
+               s->in_width, s->in_height, avctx->width, avctx->height, s->rotation,
+               s->flip ? ", flipped" : "");
+
+    return 0;
+}
+
 static int mediacodec_create_window(AVCodecContext *avctx)
 {
     MediaCodecEncContext *s = avctx->priv_data;
@@ -787,16 +962,17 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
     }
 
     ff_AMediaFormat_setString(format, "mime", codec_mime);
+    mediacodec_init_transform(avctx);
     // Workaround the alignment requirement of mediacodec. We can't do it
     // silently for AV_PIX_FMT_MEDIACODEC.
     if (avctx->pix_fmt != AV_PIX_FMT_MEDIACODEC && !s->is_helper &&
         (avctx->codec_id == AV_CODEC_ID_H264 ||
          avctx->codec_id == AV_CODEC_ID_HEVC)) {
-        s->width = FFALIGN(avctx->width, 16);
-        s->height = FFALIGN(avctx->height, 16);
+        s->width = FFALIGN(s->in_width, 16);
+        s->height = FFALIGN(s->in_height, 16);
     } else {
-        s->width = avctx->width;
-        s->height = avctx->height;
+        s->width = s->in_width;
+        s->height = s->in_height;
         if (s->width % 16 || s->height % 16)
             av_log(avctx, s->zero_copy || s->is_helper ? AV_LOG_VERBOSE : AV_LOG_WARNING,
                     "Video size %dx%d isn't align to 16, it may have device compatibility issue\n",
@@ -804,6 +980,7 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
     }
     ff_AMediaFormat_setInt32(format, "width", s->width);
     ff_AMediaFormat_setInt32(format, "height", s->height);
+    mediacodec_set_transform(avctx, format);
 
     if (avctx->pix_fmt == AV_PIX_FMT_MEDIACODEC && !s->zero_copy) {
         AVMediaCodecContext *user_ctx = avctx->hwaccel_context;
@@ -920,6 +1097,9 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         goto bailout;
     }
 
+    ret = mediacodec_check_transform(avctx);
+    if (ret < 0)
+        goto bailout;
     if (!s->is_helper)
         ff_AMediaCodec_checkParams(s->codec, s->format_params, avctx);
 
@@ -1354,8 +1534,8 @@ static int mediacodec_send_dummy_frame(AVCodecContext *avctx)
     MediaCodecEncContext *s = avctx->priv_data;
     int ret;
 
-    s->frame->width = avctx->width;
-    s->frame->height = avctx->height;
+    s->frame->width = s->in_width;
+    s->frame->height = s->in_height;
     s->frame->format = avctx->pix_fmt;
     s->frame->pts = 0;
 
@@ -1389,6 +1569,17 @@ static int mediacodec_receive_dummy_pkt(AVCodecContext *avctx, AVPacket *pkt)
         ret = mediacodec_receive(avctx, pkt);
     } while (ret == AVERROR(EAGAIN));
 
+    if (ret == AVERROR_EOF) {
+        /* Happens with a few sizes, for example when Qualcomm's HEVC encoder scales
+         * from a width of 3840 to 1918 */
+        if (s->scale_width)
+            av_log(avctx, AV_LOG_ERROR, "The encoder cannot scale %dx%d to exactly %dx%d, "
+                   "try a slightly different size\n",
+                   s->in_width, s->in_height, s->scale_width, s->scale_height);
+        else
+            av_log(avctx, AV_LOG_ERROR, "The encoder did not return a picture\n");
+        return AVERROR_EXTERNAL;
+    }
     if (ret < 0)
         return ret;
 
@@ -1422,10 +1613,11 @@ static int mediacodec_restart(AVCodecContext *avctx, const FFAMediaFormat *forma
 /* Some containers need the parameter sets before the first packet, and with a
  * window there is no frame that could be encoded to get them. So let a second
  * encoder with the same settings encode one from memory. Its parameter sets are
- * the same, which they have to be: after seeking, decoders only have these. */
+ * the same, which they have to be: after seeking, decoders only have these.
+ * This also shows whether the encoder can do what it accepted without an error. */
 static int mediacodec_borrow_extradata(AVCodecContext *avctx)
 {
-    MediaCodecEncContext *s = avctx->priv_data;
+    MediaCodecEncContext *s = avctx->priv_data, *helper_s;
     AVCodecContext *helper = avcodec_alloc_context3(avctx->codec);
     int ret;
 
@@ -1438,8 +1630,18 @@ static int mediacodec_borrow_extradata(AVCodecContext *avctx)
     if (ret < 0)
         goto end;
 
-    ((MediaCodecEncContext *)helper->priv_data)->is_helper  = 1;
-    ((MediaCodecEncContext *)helper->priv_data)->async_mode = 0;
+    helper_s = helper->priv_data;
+    helper_s->is_helper    = 1;
+    helper_s->async_mode   = 0;
+    helper_s->in_width     = s->in_width;
+    helper_s->in_height    = s->in_height;
+    helper_s->scale_width  = s->scale_width;
+    helper_s->scale_height = s->scale_height;
+    helper_s->rotation     = s->rotation;
+    helper_s->flip         = s->flip;
+    helper_s->shift_x      = s->shift_x;
+    helper_s->shift_y      = s->shift_y;
+    helper->flags    |= AV_CODEC_FLAG_GLOBAL_HEADER;
     helper->pix_fmt   = ((AVHWFramesContext *)avctx->hw_frames_ctx->data)->sw_format;
     helper->width     = avctx->width;
     helper->height    = avctx->height;
@@ -1451,7 +1653,7 @@ static int mediacodec_borrow_extradata(AVCodecContext *avctx)
     if (ret < 0)
         goto end;
 
-    if (helper->extradata_size > 0) {
+    if ((avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) && helper->extradata_size > 0) {
         avctx->extradata = av_mallocz(helper->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
         if (!avctx->extradata) {
             ret = AVERROR(ENOMEM);
@@ -1463,7 +1665,7 @@ static int mediacodec_borrow_extradata(AVCodecContext *avctx)
 
 end:
     if (ret < 0)
-        av_log(avctx, AV_LOG_ERROR, "Cannot get the extradata, %s\n", av_err2str(ret));
+        av_log(avctx, AV_LOG_ERROR, "Test picture failed, %s\n", av_err2str(ret));
     avcodec_free_context(&helper);
     return ret;
 }
@@ -1476,7 +1678,8 @@ static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFo
     size_t side_size;
     uint8_t *side;
 
-    if (!(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER))
+    if (!(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) &&
+        !s->scale_width && !s->rotation && !s->flip)
         return 0;
 
     if (s->zero_copy && extract_extradata_support(avctx))

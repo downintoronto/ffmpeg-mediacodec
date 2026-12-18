@@ -3694,6 +3694,13 @@ Quantization parameter that the rate control starts with, for I, P and B frames.
 
 @itemize
 @item
+Scale 4K video down to 1080p and encode it, all in hardware and without a picture in
+memory:
+@example
+ffmpeg -zero_copy 1 -c:v hevc_mediacodec -i INPUT -vf scale_mediacodec=1920:1080 -c:v hevc_mediacodec -b:v 5M OUTPUT
+@end example
+
+@item
 Encode with a constant quantization parameter instead of a bitrate:
 @example
 ffmpeg -i INPUT -c:v hevc_mediacodec -qp 25 OUTPUT
