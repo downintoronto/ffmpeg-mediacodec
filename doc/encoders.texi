@@ -3634,6 +3634,10 @@ but the component must be able to handle the high operating capture rate (e.g.
 240fps). This rate will be used by codec for resource planning and setting the
 operating points.
 
+@item bf @var{integer}
+Allow B-frames. Many encoders decide by the content where they use some, or
+whether at all. At the end of the stream the number of B-frames is printed.
+
 @item qp @var{integer}
 Encode all frames with this quantization parameter, from 1 to 51 for H.264 and
 HEVC. The bitrate then has no influence on the quality. This sets the limits

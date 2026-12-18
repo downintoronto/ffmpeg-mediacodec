@@ -144,6 +144,10 @@ typedef struct MediaCodecEncContext {
     int chroma_qp_offset;
     int bitrate_boost;
     AVDictionary *format_params;
+
+    /* Pictures that were displayed before one that came out earlier */
+    int64_t nb_b_frames;
+    int64_t last_pts;
 } MediaCodecEncContext;
 
 enum {
@@ -1037,6 +1041,10 @@ static int mediacodec_check_frame_count(AVCodecContext *avctx)
 {
     MediaCodecEncContext *s = avctx->priv_data;
 
+    if (avctx->max_b_frames > 0 && !s->is_helper && s->nb_packets > 1)
+        av_log(avctx, AV_LOG_INFO, "%"PRId64" of %"PRId64" frames are B-frames. The encoder decides "
+               "where it uses them.\n", s->nb_b_frames, s->nb_packets);
+
     if (!s->zero_copy || s->nb_packets == s->nb_rendered)
         return AVERROR_EOF;
 
@@ -1134,6 +1142,10 @@ static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
     ff_dts_gen_fill_pkt(avctx, &s->dts_gen, pkt);
     if (out_info.flags & ff_AMediaCodec_getBufferFlagKeyFrame(codec))
         pkt->flags |= AV_PKT_FLAG_KEY;
+    if (s->nb_packets && pkt->pts < s->last_pts)
+        s->nb_b_frames++;
+    else
+        s->last_pts = pkt->pts;
     s->nb_packets++;
     ret = 0;
 
@@ -1513,6 +1525,7 @@ bailout:
         if (ret >= 0)
             ret = err;
         ff_dts_gen_reset(&s->dts_gen);
+        s->nb_packets = s->nb_b_frames = 0;
     }
     av_bsf_flush(s->bsf);
     av_packet_free(&pkt);
@@ -1571,7 +1584,7 @@ static av_cold void mediacodec_flush(AVCodecContext *avctx)
 
     av_fifo_reset2(s->input_index);
     av_fifo_reset2(s->async_output);
-    s->nb_rendered = s->nb_packets = 0;
+    s->nb_rendered = s->nb_packets = s->nb_b_frames = 0;
     s->encode_status = 0;
 
     ff_cond_signal(&s->output_cond);
