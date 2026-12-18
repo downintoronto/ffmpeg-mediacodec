@@ -1148,6 +1148,10 @@ static int mediacodec_dec_receive_output(AVCodecContext *avctx, MediaCodecDecCon
         }
     } else {
         av_log(avctx, AV_LOG_ERROR, "Failed to dequeue output buffer (status=%zd)\n", index);
+        /* The codec is dead and fails every call from now on. Report that once
+         * and then the end of the stream, or a caller that carries on after
+         * errors would never come to an end. */
+        s->draining = s->eos = 1;
         return AVERROR_EXTERNAL;
     }
 
