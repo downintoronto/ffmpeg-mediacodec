@@ -26,10 +26,12 @@
 #include "libavutil/avassert.h"
 #include "libavutil/avstring.h"
 #include "libavutil/common.h"
+#include "libavutil/fifo.h"
 #include "libavutil/hwcontext_mediacodec.h"
 #include "libavutil/mem.h"
 #include "libavutil/log.h"
 #include "libavutil/pixfmt.h"
+#include "libavutil/thread.h"
 #include "libavutil/time.h"
 #include "libavutil/timestamp.h"
 #include "libavutil/channel_layout.h"
@@ -248,6 +250,202 @@ static enum AVPixelFormat mcdec_map_color_format(AVCodecContext *avctx,
     return ret;
 }
 
+/* Asynchronous mode. The codec announces its buffers on a thread of its own,
+ * and they wait here until the decoder asks for them.
+ *
+ * This is about speed: when polled, MediaCodec copies every picture into a
+ * buffer of its own first. For P010 that takes several times as long as decoding
+ * (90 instead of 370 fps for 2968x2160 on a Snapdragon 8 Gen 3). */
+typedef struct MediaCodecDecOutput {
+    int32_t index;
+    FFAMediaCodecBufferInfo info;
+    /* Set for a change of the output format, which has no buffer */
+    FFAMediaFormat *format;
+} MediaCodecDecOutput;
+
+typedef struct MediaCodecDecQueue {
+    AVMutex mutex;
+    AVCond cond;
+    AVFifo *input;      ///< int32_t
+    AVFifo *output;     ///< MediaCodecDecOutput
+    bool failed;
+} MediaCodecDecQueue;
+
+/* Special indexes of dequeueOutputBuffer(), the same in Java and in the NDK */
+enum {
+    INFO_TRY_AGAIN_LATER       = -1,
+    INFO_OUTPUT_FORMAT_CHANGED = -2,
+    INFO_CODEC_FAILED          = -10000,
+};
+
+static void queue_put(MediaCodecDecQueue *q, AVFifo *fifo, const void *event)
+{
+    ff_mutex_lock(&q->mutex);
+    if (av_fifo_write(fifo, event, 1) < 0)
+        q->failed = true;
+    ff_cond_signal(&q->cond);
+    ff_mutex_unlock(&q->mutex);
+}
+
+static void queue_on_input(FFAMediaCodec *codec, void *userdata, int32_t index)
+{
+    MediaCodecDecQueue *q = userdata;
+    queue_put(q, q->input, &index);
+}
+
+static void queue_on_output(FFAMediaCodec *codec, void *userdata, int32_t index,
+                            FFAMediaCodecBufferInfo *info)
+{
+    MediaCodecDecQueue *q = userdata;
+    queue_put(q, q->output, &(MediaCodecDecOutput){ .index = index, .info = *info });
+}
+
+static void queue_on_format(FFAMediaCodec *codec, void *userdata, FFAMediaFormat *format)
+{
+    MediaCodecDecQueue *q = userdata;
+    queue_put(q, q->output, &(MediaCodecDecOutput){ .format = format });
+}
+
+static void queue_on_error(FFAMediaCodec *codec, void *userdata, int error, const char *detail)
+{
+    MediaCodecDecQueue *q = userdata;
+
+    av_log(codec, AV_LOG_ERROR, "Codec error: %s, %s\n", av_err2str(error), detail);
+
+    ff_mutex_lock(&q->mutex);
+    q->failed = true;
+    ff_cond_signal(&q->cond);
+    ff_mutex_unlock(&q->mutex);
+}
+
+/* Forget all buffers, which a flush takes back. The last format still applies
+ * to what comes after it, and the codec does not announce it again. */
+static void queue_reset(MediaCodecDecQueue *q)
+{
+    MediaCodecDecOutput output, last = { 0 };
+
+    ff_mutex_lock(&q->mutex);
+    av_fifo_reset2(q->input);
+    while (av_fifo_read(q->output, &output, 1) >= 0) {
+        if (!output.format)
+            continue;
+        if (last.format)
+            ff_AMediaFormat_delete(last.format);
+        last = output;
+    }
+    if (last.format)
+        av_fifo_write(q->output, &last, 1);
+    ff_mutex_unlock(&q->mutex);
+}
+
+static void queue_free(MediaCodecDecQueue **pq)
+{
+    MediaCodecDecQueue *q = *pq;
+    MediaCodecDecOutput output;
+
+    if (!q)
+        return;
+
+    while (q->output && av_fifo_read(q->output, &output, 1) >= 0)
+        if (output.format)
+            ff_AMediaFormat_delete(output.format);
+    av_fifo_freep2(&q->input);
+    av_fifo_freep2(&q->output);
+    ff_cond_destroy(&q->cond);
+    ff_mutex_destroy(&q->mutex);
+    av_freep(pq);
+}
+
+static int queue_init(MediaCodecDecContext *s)
+{
+    static const FFAMediaCodecOnAsyncNotifyCallback callbacks = {
+        .onAsyncInputAvailable  = queue_on_input,
+        .onAsyncOutputAvailable = queue_on_output,
+        .onAsyncFormatChanged   = queue_on_format,
+        .onAsyncError           = queue_on_error,
+    };
+    MediaCodecDecQueue *q = av_mallocz(sizeof(*q));
+    int ret;
+
+    if (!q)
+        return AVERROR(ENOMEM);
+
+    ff_mutex_init(&q->mutex, NULL);
+    ff_cond_init(&q->cond, NULL);
+    q->input  = av_fifo_alloc2(16, sizeof(int32_t), AV_FIFO_FLAG_AUTO_GROW);
+    q->output = av_fifo_alloc2(16, sizeof(MediaCodecDecOutput), AV_FIFO_FLAG_AUTO_GROW);
+
+    ret = q->input && q->output ?
+          ff_AMediaCodec_setAsyncNotifyCallback(s->codec, &callbacks, q) : AVERROR(ENOMEM);
+    if (ret < 0)
+        queue_free(&q);
+    s->queue = q;
+
+    return ret;
+}
+
+/* Wait until one of the queues has something, or the codec has failed */
+static void queue_wait(MediaCodecDecQueue *q, bool input, bool output, int64_t timeout_us)
+{
+    const int64_t end = av_gettime() + timeout_us;
+    const struct timespec ts = { .tv_sec = end / 1000000, .tv_nsec = end % 1000000 * 1000 };
+
+    while (!q->failed && !(input  && av_fifo_can_read(q->input)) &&
+                         !(output && av_fifo_can_read(q->output)))
+        if (timeout_us <= 0 || ff_cond_timedwait(&q->cond, &q->mutex, &ts))
+            break;
+}
+
+ssize_t ff_mediacodec_dec_dequeue_input(MediaCodecDecContext *s, int64_t timeout_us)
+{
+    MediaCodecDecQueue *q = s->queue;
+    int32_t index = INFO_TRY_AGAIN_LATER;
+
+    if (!q)
+        return ff_AMediaCodec_dequeueInputBuffer(s->codec, timeout_us);
+
+    ff_mutex_lock(&q->mutex);
+    queue_wait(q, true, false, timeout_us);
+    if (q->failed)
+        index = INFO_CODEC_FAILED;
+    else
+        av_fifo_read(q->input, &index, 1);
+    ff_mutex_unlock(&q->mutex);
+
+    return index;
+}
+
+/* Like dequeueOutputBuffer(). Sets format along with INFO_OUTPUT_FORMAT_CHANGED. */
+static ssize_t mediacodec_dec_dequeue_output(MediaCodecDecContext *s, FFAMediaCodecBufferInfo *info,
+                                             FFAMediaFormat **format, int64_t timeout_us)
+{
+    MediaCodecDecQueue *q = s->queue;
+    MediaCodecDecOutput output = { .index = INFO_TRY_AGAIN_LATER };
+    ssize_t index;
+
+    if (!q) {
+        index = ff_AMediaCodec_dequeueOutputBuffer(s->codec, info, timeout_us);
+        if (ff_AMediaCodec_infoOutputFormatChanged(s->codec, index))
+            *format = ff_AMediaCodec_getOutputFormat(s->codec);
+        return index;
+    }
+
+    ff_mutex_lock(&q->mutex);
+    /* Do not keep the caller from sending more input, unless there is none */
+    queue_wait(q, !s->draining, true, timeout_us);
+    if (av_fifo_read(q->output, &output, 1) < 0 && q->failed)
+        output.index = INFO_CODEC_FAILED;
+    ff_mutex_unlock(&q->mutex);
+
+    if (output.format) {
+        *format = output.format;
+        return INFO_OUTPUT_FORMAT_CHANGED;
+    }
+    *info = output.info;
+
+    return output.index;
+}
+
 static void ff_mediacodec_dec_ref(MediaCodecDecContext *s)
 {
     atomic_fetch_add(&s->refcount, 1);
@@ -263,6 +461,8 @@ static void ff_mediacodec_dec_unref(MediaCodecDecContext *s)
             ff_AMediaCodec_delete(s->codec);
             s->codec = NULL;
         }
+        /* The codec's thread is gone now */
+        queue_free(&s->queue);
 
         if (s->format) {
             ff_AMediaFormat_delete(s->format);
@@ -762,6 +962,16 @@ static int mediacodec_dec_flush_codec(AVCodecContext *avctx, MediaCodecDecContex
         return AVERROR_EXTERNAL;
     }
 
+    if (s->queue) {
+        /* In asynchronous mode the codec stays idle until it is started again */
+        queue_reset(s->queue);
+        status = ff_AMediaCodec_start(codec);
+        if (status < 0) {
+            av_log(avctx, AV_LOG_ERROR, "Failed to resume codec after flushing\n");
+            return AVERROR_EXTERNAL;
+        }
+    }
+
     return 0;
 }
 
@@ -890,6 +1100,14 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
     if (ret < 0)
         goto fail;
 
+    if (s->async && s->use_ndk_codec && !s->surface &&
+        avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+        ret = queue_init(s);
+        if (ret < 0)
+            av_log(avctx, AV_LOG_VERBOSE, "No async mode (%s), polling the codec instead\n",
+                   av_err2str(ret));
+    }
+
     status = ff_AMediaCodec_configure(s->codec, format, s->surface, NULL, 0);
     if (status < 0) {
         char *desc = ff_AMediaFormat_toString(format);
@@ -963,7 +1181,7 @@ int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
     while (offset < pkt->size || (need_draining && !s->draining)) {
         ssize_t index = s->current_input_buffer;
         if (index < 0) {
-            index = ff_AMediaCodec_dequeueInputBuffer(codec, input_dequeue_timeout_us);
+            index = ff_mediacodec_dec_dequeue_input(s, input_dequeue_timeout_us);
             if (ff_AMediaCodec_infoTryAgainLater(codec, index)) {
                 av_log(avctx, AV_LOG_TRACE, "No input buffer available, try again later\n");
                 break;
@@ -1037,6 +1255,7 @@ static int mediacodec_dec_receive_output(AVCodecContext *avctx, MediaCodecDecCon
     size_t size;
     FFAMediaCodec *codec = s->codec;
     FFAMediaCodecBufferInfo info = { 0 };
+    FFAMediaFormat *new_format = NULL;
     int status;
     int64_t output_dequeue_timeout_us = OUTPUT_DEQUEUE_TIMEOUT_US;
 
@@ -1055,7 +1274,7 @@ static int mediacodec_dec_receive_output(AVCodecContext *avctx, MediaCodecDecCon
         output_dequeue_timeout_us = 0;
     }
 
-    index = ff_AMediaCodec_dequeueOutputBuffer(codec, &info, output_dequeue_timeout_us);
+    index = mediacodec_dec_dequeue_output(s, &info, &new_format, output_dequeue_timeout_us);
     if (index >= 0) {
         av_log(avctx, AV_LOG_TRACE, "Got output buffer %zd"
                 " offset=%" PRIi32 " size=%" PRIi32 " ts=%" PRIi64
@@ -1117,7 +1336,7 @@ static int mediacodec_dec_receive_output(AVCodecContext *avctx, MediaCodecDecCon
             }
         }
 
-        s->format = ff_AMediaCodec_getOutputFormat(codec);
+        s->format = new_format;
         s->has_output_format = true;
         if (!s->format) {
             av_log(avctx, AV_LOG_ERROR, "Failed to get output format\n");

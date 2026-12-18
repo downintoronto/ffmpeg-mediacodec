@@ -63,6 +63,7 @@ typedef struct MediaCodecContext {
     int amlogic_mpeg2_api23_workaround;
 
     int use_ndk_codec;
+    int async_mode;
     char *codec_name;
     // Ref. MediaFormat KEY_OPERATING_RATE
     int operating_rate;
@@ -590,6 +591,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
     s->ctx->delay_flush = s->delay_flush;
     s->ctx->use_ndk_codec = s->use_ndk_codec;
     s->ctx->requested_name = s->codec_name;
+    s->ctx->async = s->async_mode;
 
     if ((ret = ff_mediacodec_dec_init(avctx, s->ctx, codec_mime, format)) < 0) {
         s->ctx = NULL;
@@ -650,7 +652,7 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
     while (1) {
         if (s->ctx->current_input_buffer < 0 && !s->ctx->draining) {
             /* poll for input space */
-            index = ff_AMediaCodec_dequeueInputBuffer(s->ctx->codec, 0);
+            index = ff_mediacodec_dec_dequeue_input(s->ctx, 0);
             if (index < 0) {
                 /* no space, block for an output frame to appear */
                 ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, true);
@@ -739,6 +741,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
                      OFFSET(delay_flush), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
     { "ndk_codec", "Use MediaCodec from NDK",
                    OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
+    { "ndk_async", "Use NDK MediaCodec in async mode when decoding to memory",
+                   OFFSET(async_mode), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
     { "codec_name", "Select codec by name",
                     OFFSET(codec_name), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",

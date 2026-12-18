@@ -80,12 +80,18 @@ typedef struct MediaCodecDecContext {
     atomic_int serial;
 
     bool use_ndk_codec;
+    /* Ask for asynchronous mode, used if queue is set after initializing */
+    bool async;
+    struct MediaCodecDecQueue *queue;
 } MediaCodecDecContext;
 
 int ff_mediacodec_dec_init(AVCodecContext *avctx,
                            MediaCodecDecContext *s,
                            const char *mime,
                            FFAMediaFormat *format);
+
+/* Returns the index of an input buffer, or a negative value without one. */
+ssize_t ff_mediacodec_dec_dequeue_input(MediaCodecDecContext *s, int64_t timeout_us);
 
 int ff_mediacodec_dec_send(AVCodecContext *avctx,
                            MediaCodecDecContext *s,

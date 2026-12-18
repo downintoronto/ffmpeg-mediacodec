@@ -236,6 +236,10 @@ Wrappers for the decoders of Android devices, named @code{h264_mediacodec},
 Use the NDK-based MediaCodec API instead of the Java API. Enabled by default
 if @code{av_jni_get_java_vm()} returns NULL.
 
+@item ndk_async @var{boolean}
+Use the asynchronous mode of the NDK when decoding to memory, which is much
+faster for 10-bit video. Enabled by default, needs Android 9.
+
 @item codec_name @var{string}
 Use the codec with this name, for example @code{c2.qti.hevc.decoder.low_latency}.
 By default the system chooses, which normally means the first hardware decoder.
