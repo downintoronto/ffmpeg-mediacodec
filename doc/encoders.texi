@@ -3589,6 +3589,11 @@ A codec type can have multiple implementations on a single device, this option
 specify which backend to use (via MediaCodec createCodecByName API). It's NULL
 by default, and encoder is created by createEncoderByType.
 
+@item g @var{integer}
+Distance between keyframes in frames. 0 and 1 make every frame a keyframe. By
+default there is a keyframe every 6 seconds. Below Android 7.1 the distance is
+rounded to whole seconds.
+
 @item bitrate_mode @var{integer}
 
 Possible values:

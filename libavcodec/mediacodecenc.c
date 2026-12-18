@@ -45,6 +45,7 @@
 
 #define INPUT_DEQUEUE_TIMEOUT_US 8000
 #define OUTPUT_DEQUEUE_TIMEOUT_US 8000
+#define DEFAULT_KEYFRAME_INTERVAL 6 // seconds
 
 enum BitrateMode {
     /* Constant quality mode */
@@ -69,7 +70,6 @@ typedef struct MediaCodecEncContext {
     const char *name;
     FFANativeWindow *window;
 
-    int fps;
     int width;
     int height;
 
@@ -395,13 +395,52 @@ static void mediacodec_set_qp_range(AVCodecContext *avctx,
         ff_AMediaFormat_setInt32(format, "video-qp-b-max", s->qp_b_max);
 }
 
+/* frame-rate and i-frame-interval are required to configure the codec */
+static void mediacodec_set_frame_rate(AVCodecContext *avctx, FFAMediaFormat *format)
+{
+    AVRational rate = avctx->framerate;
+    /* Both keys accept a float since API level 25 */
+    const int use_float = ff_Build_SDK_INT(avctx) >= 25;
+    double interval;
+
+    if (rate.den <= 0 || rate.num < rate.den) {
+        rate = (AVRational){ 30, 1 };
+        av_log(avctx, AV_LOG_INFO, "Use %d as the default MediaFormat frame-rate\n", rate.num);
+    }
+    if (!use_float)
+        rate = (AVRational){ rate.num / rate.den, 1 };
+
+    /* MediaCodec wants seconds and turns them into a number of frames again,
+     * usually by rounding up. Ask for slightly less than gop_size frames, so
+     * that neither rounding up nor rounding to the nearest adds a frame. */
+    if (avctx->gop_size < 0)
+        interval = DEFAULT_KEYFRAME_INTERVAL;
+    else if (avctx->gop_size <= 1)
+        interval = 0;   // only keyframes
+    else
+        interval = (avctx->gop_size - 0.25) / av_q2d(rate);
+
+    if (rate.num % rate.den)
+        ff_AMediaFormat_setFloat(format, "frame-rate", av_q2d(rate));
+    else
+        ff_AMediaFormat_setInt32(format, "frame-rate", rate.num / rate.den);
+
+    if (use_float)
+        ff_AMediaFormat_setFloat(format, "i-frame-interval", interval);
+    else
+        ff_AMediaFormat_setInt32(format, "i-frame-interval",
+                                 interval ? FFMAX(lrint(interval), 1) : 0);
+
+    av_log(avctx, AV_LOG_VERBOSE, "Frame rate %.3f, a keyframe every %.3f s\n",
+           av_q2d(rate), interval);
+}
+
 static av_cold int mediacodec_init(AVCodecContext *avctx)
 {
     const char *codec_mime = NULL;
     MediaCodecEncContext *s = avctx->priv_data;
     FFAMediaFormat *format = NULL;
     int ret;
-    int gop;
     int delay;
 
     // Init async state first, so we can do cleanup safely on error path.
@@ -531,25 +570,7 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
     }
     mediacodec_set_qp_range(avctx, format);
 
-    // frame-rate and i-frame-interval are required to configure codec
-    if (avctx->framerate.num >= avctx->framerate.den && avctx->framerate.den > 0) {
-        s->fps = avctx->framerate.num / avctx->framerate.den;
-    } else {
-        s->fps = 30;
-        av_log(avctx, AV_LOG_INFO, "Use %d as the default MediaFormat frame-rate\n", s->fps);
-    }
-    gop = round(avctx->gop_size / s->fps);
-    if (gop == 0) {
-        gop = 1;
-        av_log(avctx, AV_LOG_INFO,
-                "Use %d as the default MediaFormat i-frame-interval, "
-                "please set gop_size properly (>= fps)\n", gop);
-    } else {
-        av_log(avctx, AV_LOG_DEBUG, "Set i-frame-interval to %d\n", gop);
-    }
-
-    ff_AMediaFormat_setInt32(format, "frame-rate", s->fps);
-    ff_AMediaFormat_setInt32(format, "i-frame-interval", gop);
+    mediacodec_set_frame_rate(avctx, format);
 
     ret = ff_AMediaCodecProfile_getProfileFromAVCodecContext(avctx);
     if (ret > 0) {
@@ -1077,6 +1098,7 @@ static const AVCodecHWConfigInternal *const mediacodec_hw_configs[] = {
 };
 
 static const FFCodecDefault mediacodec_defaults[] = {
+    {"g", "-1"},
     {"qmin", "-1"},
     {"qmax", "-1"},
     {NULL},
