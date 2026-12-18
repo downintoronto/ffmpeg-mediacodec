@@ -415,8 +415,19 @@ static void queue_on_format(FFAMediaCodec *codec, void *userdata, FFAMediaFormat
 static void queue_on_error(FFAMediaCodec *codec, void *userdata, int error, const char *detail)
 {
     MediaCodecDecQueue *q = userdata;
+    bool attached;
 
-    av_log(codec, AV_LOG_ERROR, "Codec error: %s, %s\n", av_err2str(error), detail);
+    /* Once the pictures go into the window of somebody else, this also happens if
+     * they close it because they need no more of them. Whoever does need another
+     * one gets an error from the decoder. */
+    ff_mutex_lock(&q->mutex);
+    attached = q->attached;
+    ff_mutex_unlock(&q->mutex);
+
+    if (attached)
+        av_log(codec, AV_LOG_VERBOSE, "The codec has stopped, its window may be closed\n");
+    else
+        av_log(codec, AV_LOG_ERROR, "Codec error: %s, %s\n", av_err2str(error), detail);
     queue_fail(q);
 }
 
