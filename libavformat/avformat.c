@@ -894,7 +894,10 @@ const AVCodec *ff_find_decoder(AVFormatContext *s, const AVStream *st,
 {
     switch (st->codecpar->codec_type) {
     case AVMEDIA_TYPE_VIDEO:
-        if (s->video_codec)    return s->video_codec;
+        /* Not for the cover picture of a video, if that is in another format */
+        if (s->video_codec && (!(st->disposition & AV_DISPOSITION_ATTACHED_PIC) ||
+                               s->video_codec->id == codec_id))
+            return s->video_codec;
         break;
     case AVMEDIA_TYPE_AUDIO:
         if (s->audio_codec)    return s->audio_codec;
