@@ -55,6 +55,8 @@
 #define MAX_STUCK_US 30000000
 /* How long to wait for the last frames to arrive at the codec, see wait_for_frames() */
 #define LAST_FRAME_WAIT_US 100000
+/* How often to try again if no picture comes back at the start, see mediacodec_generate_extradata() */
+#define MAX_DUMMY_TRIES 3
 /* Frames after which there must have been some output, far more than any encoder
  * looks ahead */
 #define MAX_FRAMES_WITHOUT_OUTPUT 120
@@ -1675,17 +1677,6 @@ static int mediacodec_receive_dummy_pkt(AVCodecContext *avctx, AVPacket *pkt)
     } while (ret == AVERROR(EAGAIN));
     s->stuck_since = 0;
 
-    if (ret == AVERROR_EOF) {
-        /* Happens with a few sizes, for example when Qualcomm's HEVC encoder scales
-         * from a width of 3840 to 1918 */
-        if (s->scale_width)
-            av_log(avctx, AV_LOG_ERROR, "The encoder cannot scale %dx%d to exactly %dx%d, "
-                   "try a slightly different size\n",
-                   s->in_width, s->in_height, s->scale_width, s->scale_height);
-        else
-            av_log(avctx, AV_LOG_ERROR, "The encoder did not return a picture\n");
-        return AVERROR_EXTERNAL;
-    }
     if (ret < 0)
         return ret;
 
@@ -1712,6 +1703,26 @@ static int mediacodec_restart(AVCodecContext *avctx, const FFAMediaFormat *forma
         ret = ff_AMediaCodec_start(s->codec);
     if (ret < 0)
         av_log(avctx, AV_LOG_ERROR, "Failed to restart MediaCodec, %s\n", av_err2str(ret));
+
+    return ret;
+}
+
+/* Get ready for the real frames after a dummy frame */
+static int mediacodec_forget_dummy(AVCodecContext *avctx, const FFAMediaFormat *format)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    int ret = 0;
+
+    if (s->eof_sent) {
+        s->eof_sent = 0;
+        /* A flush would be enough according to the documentation, but with
+         * B-frames, encoders lose track of their references after it: from
+         * the second keyframe on, frames refer to some that do not exist. */
+        ret = mediacodec_restart(avctx, format);
+        ff_dts_gen_reset(&s->dts_gen);
+        s->nb_packets = s->nb_b_frames = 0;
+    }
+    av_bsf_flush(s->bsf);
 
     return ret;
 }
@@ -1785,7 +1796,7 @@ static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFo
 {
     MediaCodecEncContext *s = avctx->priv_data;
     AVPacket *pkt = NULL;
-    int ret;
+    int ret, err;
     size_t side_size;
     uint8_t *side;
 
@@ -1808,10 +1819,30 @@ static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFo
     if (!pkt)
         return AVERROR(ENOMEM);
 
-    ret = mediacodec_send_dummy_frame(avctx);
-    if (ret < 0)
-        goto bailout;
-    ret = mediacodec_receive_dummy_pkt(avctx, pkt);
+    for (int tries = 1; ; tries++) {
+        ret = mediacodec_send_dummy_frame(avctx);
+        if (ret >= 0)
+            ret = mediacodec_receive_dummy_pkt(avctx, pkt);
+        if (ret != AVERROR_EOF || tries >= MAX_DUMMY_TRIES)
+            break;
+        /* Some encoders drop a frame once in a while if the end of the stream follows right
+         * after it. Only if that goes on, they cannot do what they are configured for. */
+        av_log(avctx, AV_LOG_VERBOSE, "No picture came back, trying again\n");
+        ret = mediacodec_forget_dummy(avctx, format);
+        if (ret < 0)
+            goto bailout;
+    }
+    if (ret == AVERROR_EOF) {
+        /* Happens with a few sizes, for example when Qualcomm's HEVC encoder scales
+         * from a width of 3840 to 1918 */
+        if (s->scale_width)
+            av_log(avctx, AV_LOG_ERROR, "The encoder cannot scale %dx%d to exactly %dx%d, "
+                   "try a slightly different size\n",
+                   s->in_width, s->in_height, s->scale_width, s->scale_height);
+        else
+            av_log(avctx, AV_LOG_ERROR, "The encoder did not return a picture\n");
+        ret = AVERROR_EXTERNAL;
+    }
     if (ret < 0)
         goto bailout;
 
@@ -1828,20 +1859,9 @@ static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFo
     }
 
 bailout:
-    if (s->eof_sent) {
-        int err;
-
-        s->eof_sent = 0;
-        /* A flush would be enough according to the documentation, but with
-         * B-frames, encoders lose track of their references after it: from
-         * the second keyframe on, frames refer to some that do not exist. */
-        err = mediacodec_restart(avctx, format);
-        if (ret >= 0)
-            ret = err;
-        ff_dts_gen_reset(&s->dts_gen);
-        s->nb_packets = s->nb_b_frames = 0;
-    }
-    av_bsf_flush(s->bsf);
+    err = mediacodec_forget_dummy(avctx, format);
+    if (ret >= 0)
+        ret = err;
     av_packet_free(&pkt);
     return ret;
 }
