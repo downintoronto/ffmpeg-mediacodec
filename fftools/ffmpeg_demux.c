@@ -1859,6 +1859,13 @@ static int ist_add(const OptionsContext *o, Demuxer *d, AVStream *st, AVDictiona
     if (ret < 0)
         return ret;
 
+    if (ist->dec && par->codec_type == AVMEDIA_TYPE_VIDEO && !(st->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+        ds->dec_opts.hwaccel_id == HWACCEL_GENERIC &&
+        ds->dec_opts.hwaccel_device_type == AV_HWDEVICE_TYPE_MEDIACODEC &&
+        (!ist->dec->wrapper_name || strcmp(ist->dec->wrapper_name, "mediacodec")))
+        av_log(ist, AV_LOG_WARNING, "-hwaccel mediacodec has no effect, the decoder %s works in "
+               "software\n", ist->dec->name);
+
     if (ist->dec) {
         ret = filter_codec_opts(o->g->codec_opts, ist->st->codecpar->codec_id,
                                 ic, st, ist->dec, &ds->decoder_opts, opts_used);
