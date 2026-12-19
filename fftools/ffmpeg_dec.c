@@ -1684,6 +1684,17 @@ static int dec_open(DecoderPriv *dp, AVDictionary **dec_opts,
     return 0;
 }
 
+int dec_reopen(Decoder *dec, AVDictionary **dec_opts, const DecoderOpts *o,
+               AVFrame *param_out)
+{
+    DecoderPriv *dp = dp_from_dec(dec);
+
+    avcodec_free_context(&dp->dec_ctx);
+    av_freep(&dp->parent_name);
+
+    return dec_open(dp, dec_opts, o, param_out);
+}
+
 int dec_init(Decoder **pdec, Scheduler *sch,
              AVDictionary **dec_opts, const DecoderOpts *o,
              AVFrame *param_out)
@@ -1700,6 +1711,15 @@ int dec_init(Decoder **pdec, Scheduler *sch,
     multiview_check_manual(dp, *dec_opts);
 
     ret = dec_open(dp, dec_opts, o, param_out);
+    if (ret < 0 && o->fallback_opts) {
+        AVDictionary *opts = NULL;
+
+        av_log(dp, AV_LOG_WARNING, "Trying again without zero-copy, which is slower\n");
+        ret = av_dict_copy(&opts, o->fallback_opts, 0);
+        if (ret >= 0)
+            ret = dec_reopen(&dp->dec, &opts, o, param_out);
+        av_dict_free(&opts);
+    }
     if (ret < 0)
         goto fail;
 

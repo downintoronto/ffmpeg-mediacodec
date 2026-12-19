@@ -249,10 +249,14 @@ Output frames that a MediaCodec encoder can take without copying them to memory.
 Needs Android 9. Possible values:
 @table @samp
 @item auto
-Currently the same as 0. This is the default.
+The default. @command{ffmpeg} chooses 1 if the only use of the video is a MediaCodec
+encoder, nothing in between needs the pictures, and the input has a format in which the
+size does not change midway, as it can in MPEG-TS. Otherwise it decodes to memory, with
+a warning that says why. In any other program this is the same as 0.
 @item 1
 Always output such frames. They can only go to a MediaCodec encoder, and each of
-them can be encoded once. Filters that need the pictures do not work.
+them can be encoded once. Filters that need the pictures do not work, and it is an error
+if the size of the video changes.
 @item 0
 Decode to memory.
 @end table

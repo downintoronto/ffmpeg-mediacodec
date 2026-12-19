@@ -948,6 +948,117 @@ static int new_stream_subtitle(Muxer *mux, const OptionsContext *o,
     return 0;
 }
 
+static int is_mediacodec(const AVCodec *codec)
+{
+    return codec && codec->wrapper_name && !strcmp(codec->wrapper_name, "mediacodec");
+}
+
+/* Whether a filter passes on frames without a picture in memory, and neither keeps nor duplicates
+ * them. AVFILTER_FLAG_METADATA_ONLY does not tell, filters that analyse pictures have it, too. */
+static int passes_hw_frames(const AVFilterParams *filter)
+{
+    static const char *const names[] = {
+        "framestep", "metadata", "null", "realtime", "select", "sendcmd", "setdar", "setfield",
+        "setparams", "setpts", "setrange", "setsar", "settb", "sidedata", "trim",
+    };
+    const AVDictionaryEntry *e = NULL;
+
+    for (int i = 0; i < FF_ARRAY_ELEMS(names); i++) {
+        if (strcmp(filter->filter_name, names[i]))
+            continue;
+        /* This one compares the pictures if the expression contains a scene change */
+        if (!strcmp(names[i], "select"))
+            while ((e = av_dict_iterate(filter->opts, e)))
+                if (strstr(e->value, "scene"))
+                    return 0;
+        return 1;
+    }
+
+    return 0;
+}
+
+/* Look for filters that need frames without a copy in memory (needs), and for the first one
+ * that cannot use those (blocker). */
+static void find_mediacodec_filters(const char *filters, int *needs, char *blocker, size_t size)
+{
+    AVFilterGraph *graph = avfilter_graph_alloc();
+    AVFilterGraphSegment *seg = NULL;
+
+    *needs     = 0;
+    blocker[0] = 0;
+
+    if (graph && avfilter_graph_segment_parse(graph, filters, 0, &seg) >= 0)
+        for (size_t i = 0; i < seg->nb_chains; i++)
+            for (size_t j = 0; j < seg->chains[i]->nb_filters; j++) {
+                const AVFilterParams *filter = seg->chains[i]->filters[j];
+                const char           *suffix = strrchr(filter->filter_name, '_');
+
+                if (suffix && !strcmp(suffix, "_mediacodec"))
+                    *needs = 1;
+                else if (!blocker[0] && !passes_hw_frames(filter))
+                    av_strlcpy(blocker, filter->filter_name, size);
+            }
+
+    avfilter_graph_segment_free(&seg);
+    avfilter_graph_free(&graph);
+}
+
+/* If a MediaCodec decoder feeds a MediaCodec encoder, the frames can stay in the hardware.
+ * Choose that if nothing speaks against it. */
+static int choose_zero_copy(MuxStream *ms, const char *filters,
+                            enum VideoSyncMethod vsync_method)
+{
+    OutputStream       *ost = &ms->ost;
+    AVCodecContext *enc_ctx = ost->enc->enc_ctx;
+    const AVPixFmtDescriptor *desc;
+    const char *reason = NULL;
+    char blocker[64], buf[128];
+    int needs, quiet = 0;
+    int64_t ndk = -1;
+
+    if (ost->type != AVMEDIA_TYPE_VIDEO || !ost->ist || !is_mediacodec(ost->ist->dec))
+        return 0;
+
+    find_mediacodec_filters(filters, &needs, blocker, sizeof(blocker));
+    if (!is_mediacodec(enc_ctx->codec) && !needs)
+        return 0;
+
+    desc = av_pix_fmt_desc_get(ost->ist->par->format);
+    av_opt_get_int(enc_ctx, "ndk_codec", AV_OPT_SEARCH_CHILDREN, &ndk);
+
+    if (!is_mediacodec(enc_ctx->codec)) {
+        reason = "the encoder is not a MediaCodec one";
+    } else if (blocker[0]) {
+        snprintf(buf, sizeof(buf), "the filter %s needs them there", blocker);
+        reason = buf;
+    } else if (enc_ctx->width || enc_ctx->height) {
+        reason = "-s is used instead of the filter scale_mediacodec";
+    } else if (vsync_method == VSYNC_CFR || vsync_method == VSYNC_VSCFR) {
+        reason = "frames may have to be duplicated for a constant frame rate, see -fps_mode";
+    } else if (enc_ctx->pix_fmt != AV_PIX_FMT_NONE && enc_ctx->pix_fmt != AV_PIX_FMT_MEDIACODEC) {
+        reason = "-pix_fmt is used";
+    } else if (enc_ctx->codec_id == AV_CODEC_ID_H264 && desc && desc->comp[0].depth > 8) {
+        reason = "the encoder only takes 8-bit video";
+    } else if (!ndk) {
+        reason = "the option ndk_codec of the encoder is 0";
+    }
+
+    if (!reason)
+        quiet = ist_request_zero_copy(ost->ist, needs, &reason);
+    if (!reason)
+        return 0;
+
+    if (needs) {
+        av_log(ost, AV_LOG_ERROR, "The MediaCodec filters need frames straight from the decoder, "
+               "but they are copied to memory: %s.\n", reason);
+        return AVERROR(EINVAL);
+    }
+    av_log(ost, quiet ? AV_LOG_VERBOSE : AV_LOG_WARNING, "The frames are copied to memory, which is "
+           "slower than zero-copy: %s.\n", reason);
+
+    return 0;
+}
+
 static int
 ost_bind_filter(const Muxer *mux, MuxStream *ms, OutputFilter *ofilter,
                 const OptionsContext *o,
@@ -1064,6 +1175,11 @@ ost_bind_filter(const Muxer *mux, MuxStream *ms, OutputFilter *ofilter,
         ost->filter = ofilter;
         ret = ofilter_bind_enc(ofilter, ms->sch_idx_enc, &opts);
     } else {
+        ret = choose_zero_copy(ms, filters, vsync_method);
+        if (ret < 0) {
+            av_freep(&filters);
+            return ret;
+        }
         ret = fg_create_simple(&ost->fg_simple, ost->ist, &filters,
                                mux->sch, ms->sch_idx_enc, &opts);
         if (ret >= 0)

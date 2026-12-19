@@ -102,6 +102,13 @@ typedef struct DemuxStream {
 
     AVDictionary            *decoder_opts;
     DecoderOpts              dec_opts;
+
+    /* The frames of a MediaCodec decoder go straight to an encoder, because we chose so */
+    int                      zero_copy;
+#define ZERO_COPY_OPTIONAL  1
+#define ZERO_COPY_REQUIRED  2
+    // how to open the decoder if that does not work out
+    AVDictionary            *memory_opts;
     char                     dec_name[16];
     // decoded media properties, as estimated by opening the decoder
     AVFrame                 *decoded_params;
@@ -1000,6 +1007,7 @@ static void ist_free(InputStream **pist)
     dec_free(&ist->decoder);
 
     av_dict_free(&ds->decoder_opts);
+    av_dict_free(&ds->memory_opts);
     av_freep(&ist->filters);
     av_freep(&ds->dec_opts.hwaccel_device);
 
@@ -1052,6 +1060,97 @@ void ifile_close(InputFile **pf)
     av_packet_free(&d->pkt_heartbeat);
 
     av_freep(pf);
+}
+
+/* What in the source is against passing its frames to an encoder without a copy.
+ * If they are required, there is no point in being careful. */
+static const char *zero_copy_obstacle(InputStream *ist, int required)
+{
+    Demuxer      *d = demuxer_from_ifile(ist->file);
+    DemuxStream *ds = ds_from_ist(ist);
+    const AVPacketSideData *sd;
+
+    if (ds->decoding_needed)
+        return "the video goes to more than one output";
+    if (d->f.ctx->iformat->flags & AVFMT_NOTIMESTAMPS)
+        return "the input has no timestamps";
+    /* An encoder cannot follow then, and nothing tells in advance */
+    if (!required && (d->f.ctx->iformat->flags & AVFMT_TS_DISCONT || !strcmp(d->f.ctx->iformat->name, "concat")))
+        return "the size may change in this type of input, use -zero_copy 1 if it does not";
+
+    sd = av_packet_side_data_get(ist->par->coded_side_data, ist->par->nb_coded_side_data,
+                                 AV_PKT_DATA_FRAME_CROPPING);
+    if (sd && sd->size >= sizeof(uint32_t) * 4 && ds->apply_cropping && ds->apply_cropping != CROP_CODEC &&
+        (AV_RL32(sd->data) | AV_RL32(sd->data + 4) | AV_RL32(sd->data + 8) | AV_RL32(sd->data + 12)))
+        return "the input has to be cropped";
+
+    sd = av_packet_side_data_get(ist->par->coded_side_data, ist->par->nb_coded_side_data,
+                                 AV_PKT_DATA_DISPLAYMATRIX);
+    if (sd && sd->size >= sizeof(int32_t) * 9 && ds->autorotate) {
+        const int32_t *m = (const int32_t *)sd->data;
+        const double theta = get_rotation(m);
+
+        if (fabs(theta - 90 * round(theta / 90)) >= 1.0)
+            return "the input has to be rotated by an odd angle";
+        /* Not all encoders that can rotate take other sizes */
+        if ((m[0] <= 0 || m[4] <= 0) && (ist->par->width % 8 || ist->par->height % 8))
+            return "the input has to be rotated, and its size is not divisible by 8";
+    }
+
+    return NULL;
+}
+
+int ist_request_zero_copy(InputStream *ist, int required, const char **reason)
+{
+    DemuxStream *ds = ds_from_ist(ist);
+    const AVDictionaryEntry *chosen = av_dict_get(ds->decoder_opts, "zero_copy", NULL, 0);
+    const AVDictionaryEntry *ndk    = av_dict_get(ds->decoder_opts, "ndk_codec", NULL, 0);
+
+    *reason = NULL;
+    if (chosen && strcmp(chosen->value, "auto") && strcmp(chosen->value, "-1")) {
+        if (!strcmp(chosen->value, "0"))
+            *reason = "the option zero_copy of the decoder is 0";
+        return 1;
+    }
+    /* -hwaccel mediacodec asks for the same, unless there is a hardware device with a
+     * window that the frames go to */
+    if (ds->dec_opts.hwaccel_id != HWACCEL_NONE &&
+        (ds->dec_opts.hwaccel_device_type != AV_HWDEVICE_TYPE_MEDIACODEC || ds->dec_opts.hwaccel_device ||
+         hw_device_get_by_type(AV_HWDEVICE_TYPE_MEDIACODEC))) {
+        *reason = "-hwaccel is used";
+        return 1;
+    }
+    if (ndk && !strcmp(ndk->value, "0")) {
+        *reason = "the option ndk_codec of the decoder is 0";
+        return 1;
+    }
+
+    *reason = zero_copy_obstacle(ist, required);
+    if (!*reason) {
+        ds->zero_copy           = required ? ZERO_COPY_REQUIRED : ZERO_COPY_OPTIONAL;
+        ds->dec_opts.hwaccel_id = HWACCEL_NONE;     // the decoder needs no device
+    }
+
+    return 0;
+}
+
+/* Frames that go straight to an encoder cannot go anywhere else. Nothing was decoded
+ * yet, so change to a decoder that copies them to memory. */
+static int ist_leave_zero_copy(InputStream *ist)
+{
+    DemuxStream *ds = ds_from_ist(ist);
+
+    if (ds->zero_copy == ZERO_COPY_REQUIRED) {
+        av_log(ist, AV_LOG_ERROR, "The video goes to more than one output, but a MediaCodec "
+               "filter of the first one only works if it is the only one.\n");
+        return AVERROR(EINVAL);
+    }
+
+    av_log(ist, AV_LOG_WARNING, "The video goes to more than one output, so it is decoded to "
+           "memory. That is slower than zero-copy.\n");
+    ds->zero_copy = 0;
+
+    return dec_reopen(ist->decoder, &ds->memory_opts, &ds->dec_opts, ds->decoded_params);
 }
 
 int ist_use(InputStream *ist, int decoding_needed,
@@ -1137,6 +1236,12 @@ int ist_use(InputStream *ist, int decoding_needed,
         break;
     }
 
+    if (decoding_needed && ds->sch_idx_dec >= 0 && ds->zero_copy) {
+        ret = ist_leave_zero_copy(ist);
+        if (ret < 0)
+            return ret;
+    }
+
     if (decoding_needed && ds->sch_idx_dec < 0) {
         int is_audio = ist->st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
         int is_unreliable = !!(d->f.ctx->iformat->flags & AVFMT_NOTIMESTAMPS);
@@ -1179,6 +1284,18 @@ int ist_use(InputStream *ist, int decoding_needed,
         ds->decoded_params = av_frame_alloc();
         if (!ds->decoded_params)
             return AVERROR(ENOMEM);
+
+        if (ds->zero_copy) {
+            ret = av_dict_copy(&ds->memory_opts, ds->decoder_opts, 0);
+            if (ret >= 0)
+                ret = av_dict_set(&ds->memory_opts, "zero_copy", "0", 0);
+            if (ret >= 0)
+                ret = av_dict_set(&ds->decoder_opts, "zero_copy", "1", 0);
+            if (ret < 0)
+                return ret;
+            if (ds->zero_copy == ZERO_COPY_OPTIONAL)
+                ds->dec_opts.fallback_opts = ds->memory_opts;
+        }
 
         ret = dec_init(&ist->decoder, d->sch,
                        &ds->decoder_opts, &ds->dec_opts, ds->decoded_params);

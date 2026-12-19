@@ -449,6 +449,9 @@ typedef struct DecoderOpts {
     // Either forced (when DECODER_FLAG_FRAMERATE_FORCED is set) or
     // estimated (otherwise) video framerate.
     AVRational                  framerate;
+
+    // If non-NULL, the options for another try without zero-copy, should the decoder not open.
+    const AVDictionary         *fallback_opts;
 } DecoderOpts;
 
 typedef struct Decoder {
@@ -879,6 +882,12 @@ int dec_create(const OptionsContext *o, const char *arg, Scheduler *sch);
 int dec_init(Decoder **pdec, Scheduler *sch,
              AVDictionary **dec_opts, const DecoderOpts *o,
              AVFrame *param_out);
+
+/**
+ * Open a decoder again with other options, before it got any packet.
+ */
+int dec_reopen(Decoder *dec, AVDictionary **dec_opts, const DecoderOpts *o,
+               AVFrame *param_out);
 void dec_free(Decoder **pdec);
 
 /*
@@ -928,6 +937,18 @@ int64_t of_filesize(OutputFile *of);
 
 int ifile_open(const OptionsContext *o, const char *filename, Scheduler *sch);
 void ifile_close(InputFile **f);
+
+/**
+ * Let the MediaCodec decoder of this stream pass its frames straight to an encoder,
+ * without a copy in memory. Has to be called before the stream is used, it has no
+ * effect if there is a reason against it.
+ *
+ * @param required the frames cannot be used in any other way
+ * @param reason   why it is not possible, or NULL if it is
+ * @return 1 if the user chose that the frames are copied to memory, so that there is no
+ *         need to tell them, 0 otherwise
+ */
+int ist_request_zero_copy(InputStream *ist, int required, const char **reason);
 
 int ist_use(InputStream *ist, int decoding_needed,
             const ViewSpecifier *vs, SchedulerNode *src);

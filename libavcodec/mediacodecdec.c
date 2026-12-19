@@ -761,7 +761,7 @@ static const AVOption ff_mediacodec_vdec_options[] = {
               OFFSET(p010), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
     { "zero_copy", "Pass the pictures to a MediaCodec encoder without copying them to memory",
                    OFFSET(zero_copy), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 1, VD, .unit = "zero_copy" },
-    { "auto", "Currently the same as 0", 0, AV_OPT_TYPE_CONST, {.i64 = -1}, 0, 0, VD, .unit = "zero_copy" },
+    { "auto", "Copy them, unless ffmpeg finds out that it is not needed", 0, AV_OPT_TYPE_CONST, {.i64 = -1}, 0, 0, VD, .unit = "zero_copy" },
     { "codec_name", "Select codec by name",
                     OFFSET(codec_name), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",
