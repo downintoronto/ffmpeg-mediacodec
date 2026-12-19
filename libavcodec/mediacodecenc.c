@@ -48,6 +48,7 @@
 #define INPUT_DEQUEUE_TIMEOUT_US 8000
 #define OUTPUT_DEQUEUE_TIMEOUT_US 8000
 #define DEFAULT_KEYFRAME_INTERVAL 6 // seconds
+#define DEFAULT_MIN_QP 15           // see mediacodec_set_qp_range()
 /* How long to wait for the next output at the end of the stream, in 1/10 seconds */
 #define MAX_EOF_WAIT 100
 /* Frames after which there must have been some output, far more than any encoder
@@ -595,48 +596,43 @@ static int mediacodec_set_qp_range(AVCodecContext *avctx,
 
     const int max_qp = avctx->codec_id == AV_CODEC_ID_H264 ||
                        avctx->codec_id == AV_CODEC_ID_HEVC ? 51 : 255;
+    /* For I, P and B frames. MediaCodec has no mode for a constant quantizer, but if
+     * both limits are the same, the rate control has no choice. */
+    const int limits[3][2] = {
+        { s->qp_i_min, s->qp_i_max }, { s->qp_p_min, s->qp_p_max }, { s->qp_b_min, s->qp_b_max },
+    };
 
-    /* MediaCodec has no mode for a constant quantizer, but with these limits the
-     * rate control has no choice. A limit of 0 counts as none. */
-    if (!s->qp || s->qp > max_qp) {
+    if (!s->qp || s->qp > max_qp) {     // a limit of 0 counts as none
         av_log(avctx, AV_LOG_ERROR, "The option qp has to be between 1 and %d\n", max_qp);
         return AVERROR(EINVAL);
     }
-    if (s->qp > 0) {
-        ff_AMediaFormat_setInt32(format, "video-qp-i-min", s->qp);
-        ff_AMediaFormat_setInt32(format, "video-qp-i-max", s->qp);
-        ff_AMediaFormat_setInt32(format, "video-qp-p-min", s->qp);
-        ff_AMediaFormat_setInt32(format, "video-qp-p-max", s->qp);
-        ff_AMediaFormat_setInt32(format, "video-qp-b-min", s->qp);
-        ff_AMediaFormat_setInt32(format, "video-qp-b-max", s->qp);
+
+    for (int i = 0; i < FF_ARRAY_ELEMS(limits); i++) {
+        const int min = limits[i][0] >= 0 ? limits[i][0] : avctx->qmin >= 0 ? avctx->qmin : s->qp;
+        const int max = limits[i][1] >= 0 ? limits[i][1] : avctx->qmax >= 0 ? avctx->qmax : s->qp;
+        char key[64];
+
+        if (min >= 0) {
+            snprintf(key, sizeof(key), "video-qp-%c-min", "ipb"[i]);
+            ff_AMediaFormat_setInt32(format, key, min);
+        }
+        if (max >= 0) {
+            snprintf(key, sizeof(key), "video-qp-%c-max", "ipb"[i]);
+            ff_AMediaFormat_setInt32(format, key, max);
+        }
+
+        /* Older encoders of Qualcomm (seen with Android 15) ignore these entries and
+         * have their own. A single one of them is not enough: they take a missing upper
+         * limit for 0. Their rate control also needs a lower limit. While the picture
+         * is black it goes down to 0, spends far too much on the first frame after that,
+         * and makes up for it with the highest quantizer for up to 2 seconds. */
+        if (max_qp == 51) {
+            snprintf(key, sizeof(key), "vendor.qti-ext-enc-qp-range.qp-%c-min", "ipb"[i]);
+            ff_AMediaFormat_setInt32(format, key, min >= 0 ? min : max >= 0 ? FFMIN(DEFAULT_MIN_QP, max) : DEFAULT_MIN_QP);
+            snprintf(key, sizeof(key), "vendor.qti-ext-enc-qp-range.qp-%c-max", "ipb"[i]);
+            ff_AMediaFormat_setInt32(format, key, max >= 0 ? max : max_qp);
+        }
     }
-
-    // Handle common options in AVCodecContext first.
-    if (avctx->qmin >= 0) {
-        ff_AMediaFormat_setInt32(format, "video-qp-i-min", avctx->qmin);
-        ff_AMediaFormat_setInt32(format, "video-qp-p-min", avctx->qmin);
-        ff_AMediaFormat_setInt32(format, "video-qp-b-min", avctx->qmin);
-    }
-
-    if (avctx->qmax >= 0) {
-        ff_AMediaFormat_setInt32(format, "video-qp-i-max", avctx->qmax);
-        ff_AMediaFormat_setInt32(format, "video-qp-p-max", avctx->qmax);
-        ff_AMediaFormat_setInt32(format, "video-qp-b-max", avctx->qmax);
-    }
-
-    if (s->qp_i_min >= 0)
-        ff_AMediaFormat_setInt32(format, "video-qp-i-min", s->qp_i_min);
-    if (s->qp_p_min >= 0)
-        ff_AMediaFormat_setInt32(format, "video-qp-p-min", s->qp_p_min);
-    if (s->qp_b_min >= 0)
-        ff_AMediaFormat_setInt32(format, "video-qp-b-min", s->qp_b_min);
-
-    if (s->qp_i_max >= 0)
-        ff_AMediaFormat_setInt32(format, "video-qp-i-max", s->qp_i_max);
-    if (s->qp_p_max >= 0)
-        ff_AMediaFormat_setInt32(format, "video-qp-p-max", s->qp_p_max);
-    if (s->qp_b_max >= 0)
-        ff_AMediaFormat_setInt32(format, "video-qp-b-max", s->qp_b_max);
 
     for (int i = 0; i < FF_ARRAY_ELEMS(init_qp); i++) {
         if (init_qp[i].qp < 0)
