@@ -1318,6 +1318,16 @@ static int choose_decoder(const OptionsContext *o, void *logctx,
         int ret = find_codec(NULL, codec_name, st->codecpar->codec_type, 0, pcodec);
         if (ret < 0)
             return ret;
+
+        /* -c:v is meant for the video, not for its cover picture */
+        if ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+            (*pcodec)->id != st->codecpar->codec_id) {
+            av_log(logctx, AV_LOG_VERBOSE, "Not using the decoder %s for an attached picture "
+                   "in the format %s\n", codec_name, avcodec_get_name(st->codecpar->codec_id));
+            *pcodec = avcodec_find_decoder(st->codecpar->codec_id);
+            return 0;
+        }
+
         st->codecpar->codec_id = (*pcodec)->id;
         if (recast_media && st->codecpar->codec_type != (*pcodec)->type)
             st->codecpar->codec_type = (*pcodec)->type;
