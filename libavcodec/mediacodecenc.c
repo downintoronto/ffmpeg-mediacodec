@@ -57,7 +57,7 @@
 /* Settings of Qualcomm's encoders */
 #define KEY_BITRATE_BOOST "vendor.qti-ext-enc-bitrate-boost-margin.value"
 #define KEY_CHROMA_OFFSET "vendor.qti-ext-enc-chroma-qp-offset.value"
-#define CHROMA_QP_OFFSET_DEFAULT -13  // leave it to the codec
+#define CHROMA_QP_OFFSET_AUTO -13
 /* They can also scale their input down, rotate and flip it */
 #define KEY_SCALE_WIDTH  "vendor.qti-ext-down-scalar.output-width"
 #define KEY_SCALE_HEIGHT "vendor.qti-ext-down-scalar.output-height"
@@ -1080,8 +1080,12 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
 
     if (s->bitrate_boost >= 0)
         ff_AMediaFormat_setInt32(format, KEY_BITRATE_BOOST, s->bitrate_boost);
-    if (s->chroma_qp_offset != CHROMA_QP_OFFSET_DEFAULT)
+    /* On its own, Qualcomm's HEVC encoder uses -12 for all 10-bit video. HDR needs a
+     * finer chroma, but for SDR that only takes a lot of bits away from luma. */
+    if (s->chroma_qp_offset != CHROMA_QP_OFFSET_AUTO)
         ff_AMediaFormat_setInt32(format, KEY_CHROMA_OFFSET, s->chroma_qp_offset);
+    else if (avctx->color_trc != AVCOL_TRC_SMPTE2084 && avctx->color_trc != AVCOL_TRC_ARIB_STD_B67)
+        ff_AMediaFormat_setInt32(format, KEY_CHROMA_OFFSET, 0);
 
     ret = ff_AMediaFormat_setParams(format, s->format_params, avctx);
     if (ret < 0)
@@ -1874,10 +1878,11 @@ static const FFCodecDefault mediacodec_defaults[] = {
     { "bitrate_boost", "Percentage by which VBR may exceed the bitrate, -1 for the default of the codec "   \
                     "(Qualcomm)",                                                                           \
                     OFFSET(bitrate_boost), AV_OPT_TYPE_INT, {.i64 = 0}, -1, 100, VE },                      \
-    { "chroma_qp_offset", "Chroma QP offset, lower values spend more bits on chroma, -13 for the "          \
-                    "default of the codec (Qualcomm)",                                                      \
-                    OFFSET(chroma_qp_offset), AV_OPT_TYPE_INT, {.i64 = CHROMA_QP_OFFSET_DEFAULT},           \
-                    CHROMA_QP_OFFSET_DEFAULT, 12, VE },                                                     \
+    { "chroma_qp_offset", "Chroma QP offset, lower values spend more bits on chroma (Qualcomm)",            \
+                    OFFSET(chroma_qp_offset), AV_OPT_TYPE_INT, {.i64 = CHROMA_QP_OFFSET_AUTO},              \
+                    CHROMA_QP_OFFSET_AUTO, 12, VE, .unit = "chroma_qp_offset" },                            \
+    { "auto", "0 for SDR, the default of the codec for HDR",                                                \
+                    0, AV_OPT_TYPE_CONST, {.i64 = CHROMA_QP_OFFSET_AUTO}, 0, 0, VE, .unit = "chroma_qp_offset" }, \
     { "format_params", "More MediaFormat entries for the codec, a :-separated list of key=value",           \
                     OFFSET(format_params), AV_OPT_TYPE_DICT, {0}, 0, 0, VE },                               \
     FF_DTS_GEN_REORDER_DELAY_OPTION(OFFSET(reorder_delay), VE),                                             \

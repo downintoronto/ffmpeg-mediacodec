@@ -3680,9 +3680,11 @@ usually means 25.
 @item chroma_qp_offset @var{integer}
 Difference between the quantization parameters of chroma and luma. Lower values
 spend more bits on chroma. The codecs known so far only distinguish -12 from
-everything else, which they take as 0. By default the codec decides, and the HEVC
-encoder takes -12 for 10-bit video, which costs a lot of bits. 0 gives luma the same
-quality at a clearly lower bitrate.
+everything else, which they take as 0.
+
+The default @samp{auto} is 0 for SDR and leaves HDR to the codec. The HEVC encoder
+uses -12 for 10-bit video on its own. In SDR, luma then needs a much higher bitrate
+for the same quality.
 
 @item qp_i_init @var{integer}
 @item qp_p_init @var{integer}
