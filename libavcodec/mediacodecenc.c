@@ -51,6 +51,8 @@
 #define DEFAULT_MIN_QP 15           // see mediacodec_set_qp_range()
 /* How long to wait for the next output at the end of the stream, in 1/10 seconds */
 #define MAX_EOF_WAIT 100
+/* How long to wait for the last frames to arrive at the codec, see wait_for_frames() */
+#define LAST_FRAME_WAIT_US 100000
 /* Frames after which there must have been some output, far more than any encoder
  * looks ahead */
 #define MAX_FRAMES_WITHOUT_OUTPUT 120
@@ -101,6 +103,7 @@ typedef struct MediaCodecEncContext {
     int attached;
     int eos;
     int64_t nb_rendered;
+    int64_t nb_collected;
     int64_t nb_packets;
 
     /* What the codec is configured with. The size of the output, unless it
@@ -479,6 +482,9 @@ static void *collect_output(void *arg)
         ff_AMediaCodec_releaseOutputBuffer(s->codec, output.index, 0);
 
         ff_mutex_lock(&s->output_mutex);
+        if (output.buf_info.size > 0 &&
+            !(output.buf_info.flags & ff_AMediaCodec_getBufferFlagCodecConfig(s->codec)))
+            s->nb_collected++;
         if ((output.buf_info.size > 0 && !output.data) ||
             av_fifo_write(s->collected, &output, 1) < 0) {
             av_free(output.data);
@@ -1377,6 +1383,27 @@ static int mediacodec_get_input_index(AVCodecContext *avctx, ssize_t *index)
 }
 
 
+/* Frames reach the codec through its window, the end of the stream does not. If it is
+ * faster, the codec ignores the frames that are still on their way. There is no way to
+ * see them arrive, so wait until all of them came out, or nothing did for a while. */
+static void wait_for_frames(AVCodecContext *avctx)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    int64_t last = -1;
+
+    ff_mutex_lock(&s->output_mutex);
+    while (!s->encode_status && s->nb_collected < s->nb_rendered && s->nb_collected != last) {
+        const int64_t end = av_gettime() + LAST_FRAME_WAIT_US;
+        const struct timespec ts = { .tv_sec = end / 1000000, .tv_nsec = end % 1000000 * 1000 };
+
+        last = s->nb_collected;
+        while (!s->encode_status && s->nb_collected == last)
+            if (ff_cond_timedwait(&s->output_cond, &s->output_mutex, &ts))
+                break;
+    }
+    ff_mutex_unlock(&s->output_mutex);
+}
+
 static int mediacodec_render(AVCodecContext *avctx, const AVFrame *frame)
 {
     MediaCodecEncContext *s = avctx->priv_data;
@@ -1440,6 +1467,8 @@ static int mediacodec_send(AVCodecContext *avctx,
 
     if (s->window) {
         if (!frame) {
+            if (s->zero_copy)
+                wait_for_frames(avctx);
             s->eof_sent = 1;
             return ff_AMediaCodec_signalEndOfInputStream(codec);
         }
@@ -1796,7 +1825,7 @@ static av_cold void mediacodec_flush(AVCodecContext *avctx)
 
     av_fifo_reset2(s->input_index);
     av_fifo_reset2(s->async_output);
-    s->nb_rendered = s->nb_packets = s->nb_b_frames = 0;
+    s->nb_rendered = s->nb_collected = s->nb_packets = s->nb_b_frames = 0;
     s->encode_status = 0;
 
     ff_cond_signal(&s->output_cond);
