@@ -74,6 +74,12 @@ typedef struct MediaCodecDecContext {
     int display_height;
 
     uint64_t output_buffer_count;
+
+    /* The last timestamps that were made up for packets without one, in microseconds.
+     * More than a codec can hold at once. */
+    int64_t made_up_pts[128];
+    uint64_t nb_made_up_pts;
+    int64_t last_sent_pts;
     ssize_t current_input_buffer;
 
     bool delay_flush;
