@@ -1968,6 +1968,33 @@ static void sub2video_prepare(InputFilterPriv *ifp)
     ifp->sub2video.initialize = 1;
 }
 
+/* Let the encoder apply the display matrix. Returns 1 if there is nothing left to do. */
+static int insert_mediacodec_transpose(const InputFilterPriv *ifp,
+                                       AVFilterContext **last_filter, int *pad_idx)
+{
+    static const char *const dirs[4][2] = {     // by the angle, and whether it is mirrored
+        { NULL, "vflip" }, { "clock", "cclock_flip" }, { "reversal", "hflip" }, { "cclock", "clock_flip" },
+    };
+    const int32_t *m = ifp->displaymatrix;
+    const int mirrored = (int64_t)m[0] * m[4] - (int64_t)m[1] * m[3] < 0;
+    const double theta = get_rotation(m);
+    const int quarter  = lrint(theta / 90);
+    const char *dir;
+    int ret;
+
+    if (!ifp->displaymatrix_present)
+        return 1;
+    if (fabs(theta - quarter * 90) >= 1.0)
+        return 0;
+
+    dir = dirs[quarter & 3][mirrored];
+    if (!dir)
+        return 1;
+    ret = insert_filter(last_filter, pad_idx, "transpose_mediacodec", dir);
+
+    return ret < 0 ? ret : 1;
+}
+
 static int configure_input_video_filter(FilterGraph *fg, AVFilterGraph *graph,
                                         InputFilter *ifilter, AVFilterInOut *in)
 {
@@ -2037,7 +2064,13 @@ static int configure_input_video_filter(FilterGraph *fg, AVFilterGraph *graph,
     // TODO: insert hwaccel enabled filters like transpose_vaapi into the graph
     ifp->displaymatrix_applied = 0;
     if ((ifp->opts.flags & IFILTER_FLAG_AUTOROTATE) &&
-        !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+        ifp->format == AV_PIX_FMT_MEDIACODEC && ifp->hw_frames_ctx) {
+        ret = insert_mediacodec_transpose(ifp, &last_filter, &pad_idx);
+        if (ret < 0)
+            return ret;
+        ifp->displaymatrix_applied = ret;
+    } else if ((ifp->opts.flags & IFILTER_FLAG_AUTOROTATE) &&
+               !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
         int32_t *displaymatrix = ifp->displaymatrix;
         double theta;
 
@@ -2360,6 +2393,20 @@ fail:
     return ret;
 }
 
+/* Will the filtergraph rotate the frames, so that they do not need the matrix any more? */
+static int applies_displaymatrix(const InputFilterPriv *ifp, const AVFrame *frame)
+{
+    if (!(ifp->opts.flags & IFILTER_FLAG_AUTOROTATE))
+        return 0;
+
+    if (ifp->format == AV_PIX_FMT_MEDIACODEC && frame->hw_frames_ctx) {
+        const double theta = get_rotation(ifp->displaymatrix);
+        return fabs(theta - 90 * round(theta / 90)) < 1.0;
+    }
+
+    return !(av_pix_fmt_desc_get(ifp->format)->flags & AV_PIX_FMT_FLAG_HWACCEL);
+}
+
 static int ifilter_parameters_from_frame(InputFilter *ifilter, const AVFrame *frame)
 {
     InputFilterPriv *ifp = ifp_from_ifilter(ifilter);
@@ -2406,8 +2453,7 @@ static int ifilter_parameters_from_frame(InputFilter *ifilter, const AVFrame *fr
     sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
     if (sd) {
         memcpy(ifp->displaymatrix, sd->data, sizeof(ifp->displaymatrix));
-        if ((ifp->opts.flags & IFILTER_FLAG_AUTOROTATE) &&
-            !(av_pix_fmt_desc_get(ifp->format)->flags & AV_PIX_FMT_FLAG_HWACCEL))
+        if (applies_displaymatrix(ifp, frame))
             av_frame_side_data_remove(&ifp->side_data, &ifp->nb_side_data, AV_FRAME_DATA_DISPLAYMATRIX);
     }
     ifp->displaymatrix_present = !!sd;
