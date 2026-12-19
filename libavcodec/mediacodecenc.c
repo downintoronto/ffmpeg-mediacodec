@@ -748,12 +748,21 @@ static const AVMediaCodecFramesContext *get_frames_hwctx(AVCodecContext *avctx)
     return hwctx->attach && hwctx->render ? hwctx : NULL;
 }
 
+/* How much padding there is on both sides after scaling from one size to another. Rounded up
+ * to even numbers, so that nothing of it gets into the picture. */
+static void scale_padding(int to, int from, int *before, int *after)
+{
+    *before = FFALIGN(av_rescale_rnd(*before, to, from, AV_ROUND_UP), 2);
+    *after  = FFALIGN(av_rescale_rnd(*after,  to, from, AV_ROUND_UP), 2);
+}
+
 /* Find out what has to be done to the pictures on their way into the stream */
 static void mediacodec_init_transform(AVCodecContext *avctx)
 {
     MediaCodecEncContext *s = avctx->priv_data;
     const AVMediaCodecFramesContext *hwctx = get_frames_hwctx(avctx);
     int width = avctx->width, height = avctx->height;
+    int scaled, padded;
 
     /* The helper got all of this from the encoder that it helps */
     if (s->is_helper)
@@ -761,26 +770,37 @@ static void mediacodec_init_transform(AVCodecContext *avctx)
 
     s->in_width  = avctx->width;
     s->in_height = avctx->height;
-    if (!hwctx || !hwctx->picture_width || !hwctx->picture_height)
+    if (!hwctx)
         return;
 
-    s->in_width  = hwctx->picture_width;
-    s->in_height = hwctx->picture_height;
-    /* The codec flips after the rotation, not before */
-    s->rotation  = hwctx->hflip ? (360 - hwctx->rotation) % 360 : hwctx->rotation;
-    s->flip      = hwctx->hflip ? FLIP_HORIZONTAL : 0;
+    if (hwctx->picture_width && hwctx->picture_height) {
+        s->in_width  = hwctx->picture_width;
+        s->in_height = hwctx->picture_height;
+        /* The codec flips after the rotation, not before */
+        s->rotation  = hwctx->hflip ? (360 - hwctx->rotation) % 360 : hwctx->rotation;
+        s->flip      = hwctx->hflip ? FLIP_HORIZONTAL : 0;
+    }
 
     if (s->rotation % 180)
         FFSWAP(int, width, height);
-    if (width != s->in_width || height != s->in_height) {
+    scaled = width != s->in_width || height != s->in_height;
+    if (scaled) {
         s->scale_width  = width;
         s->scale_height = height;
-    } else if ((s->rotation || s->flip) && hwctx->buffer_width) {
-        /* The decoder's buffers can have padding around the picture, usually to the
-         * right and below. Some codecs rotate it along with the picture but then crop
-         * as if it was still there, so that a part of the picture is out of sight.
-         * Pass all of it off as the picture, then every codec does the same, and crop
-         * it here. This also avoids sizes that the codec cannot rotate. */
+    }
+
+    /* The decoder's buffers can have padding around the picture, usually to the right and
+     * below. There are two cases in which codecs do not get along with it. Pass all of the
+     * buffer off as the picture then, so that there is no padding, and crop it here.
+     * 1. Some codecs rotate it along with the picture but then crop as if it was still there,
+     *    so that a part of the picture is out of sight. This also avoids sizes that the codec
+     *    cannot rotate.
+     * 2. Codecs expect the size to be rounded up to a multiple of 16. If there is more, for
+     *    example 736 rows for a picture with 720, some stop working at the first frame. */
+    padded = (avctx->codec_id == AV_CODEC_ID_H264 || avctx->codec_id == AV_CODEC_ID_HEVC) &&
+             (hwctx->buffer_width  > FFALIGN(s->in_width,  16) ||
+              hwctx->buffer_height > FFALIGN(s->in_height, 16));
+    if (hwctx->buffer_width && (padded || (!scaled && (s->rotation || s->flip)))) {
         int left   = hwctx->crop_left;
         int top    = hwctx->crop_top;
         int right  = hwctx->buffer_width  - s->in_width  - left;
@@ -794,12 +814,20 @@ static void mediacodec_init_transform(AVCodecContext *avctx)
             top    = tmp;
         }
         if (left > 0 || top > 0 || right > 0 || bottom > 0) {
+            if (scaled) {
+                scale_padding(avctx->width,  s->rotation % 180 ? s->in_height : s->in_width,  &left, &right);
+                scale_padding(avctx->height, s->rotation % 180 ? s->in_width  : s->in_height, &top,  &bottom);
+            }
             s->in_width    = hwctx->buffer_width;
             s->in_height   = hwctx->buffer_height;
             s->crop_left   = s->flip ? right : left;
             s->crop_top    = top;
             s->crop_width  = avctx->width  + left + right;
             s->crop_height = avctx->height + top + bottom;
+            if (scaled) {
+                s->scale_width  = s->rotation % 180 ? s->crop_height : s->crop_width;
+                s->scale_height = s->rotation % 180 ? s->crop_width  : s->crop_height;
+            }
         }
     }
 }
