@@ -51,6 +51,8 @@
 #define DEFAULT_MIN_QP 15           // see mediacodec_set_qp_range()
 /* How long to wait for the next output at the end of the stream, in 1/10 seconds */
 #define MAX_EOF_WAIT 100
+/* The codec is dead if it takes no frame and returns none for so long */
+#define MAX_STUCK_US 30000000
 /* How long to wait for the last frames to arrive at the codec, see wait_for_frames() */
 #define LAST_FRAME_WAIT_US 100000
 /* Frames after which there must have been some output, far more than any encoder
@@ -104,6 +106,7 @@ typedef struct MediaCodecEncContext {
     int eos;
     int64_t nb_rendered;
     int64_t nb_collected;
+    int64_t stuck_since;    // 0 if it is not
     int64_t nb_packets;
 
     /* What the codec is configured with. The size of the output, unless it
@@ -1354,6 +1357,7 @@ static int mediacodec_get_input_index(AVCodecContext *avctx, ssize_t *index)
 {
     MediaCodecEncContext *s = avctx->priv_data;
     FFAMediaCodec *codec = s->codec;
+    int64_t start;
     int ret = 0;
     int32_t n;
 
@@ -1365,14 +1369,25 @@ static int mediacodec_get_input_index(AVCodecContext *avctx, ssize_t *index)
     ff_mutex_lock(&s->input_mutex);
 
     n = -1;
+    start = av_gettime_relative();
     while (n < 0 && !s->encode_status) {
         if (av_fifo_can_read(s->input_index) > 0) {
             av_fifo_read(s->input_index, &n, 1);
             break;
         }
 
-        if (n < 0 && !s->encode_status)
-            ff_cond_wait(&s->input_cond, &s->input_mutex);
+        if (n < 0 && !s->encode_status) {
+            /* In short steps. This clock goes on while the device is asleep, the codec does not. */
+            const int64_t end = av_gettime() + 1000000;
+            const struct timespec ts = { .tv_sec = end / 1000000, .tv_nsec = end % 1000000 * 1000 };
+
+            ff_cond_timedwait(&s->input_cond, &s->input_mutex, &ts);
+            if (!av_fifo_can_read(s->input_index) && !s->encode_status &&
+                av_gettime_relative() - start > MAX_STUCK_US) {
+                av_log(avctx, AV_LOG_ERROR, "The encoder takes no more frames\n");
+                s->encode_status = AVERROR_EXTERNAL;
+            }
+        }
     }
 
     ret = s->encode_status;
@@ -1513,6 +1528,24 @@ static int mediacodec_send(AVCodecContext *avctx,
     return 0;
 }
 
+/* Codecs can stop working without reporting an error */
+static int mediacodec_check_progress(AVCodecContext *avctx, int progress)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    const int64_t now = av_gettime_relative();
+
+    if (progress) {
+        s->stuck_since = 0;
+    } else if (!s->stuck_since) {
+        s->stuck_since = now;
+    } else if (now - s->stuck_since > MAX_STUCK_US) {
+        av_log(avctx, AV_LOG_ERROR, "The encoder takes no more frames and returns nothing\n");
+        return AVERROR_EXTERNAL;
+    }
+
+    return 0;
+}
+
 static int mediacodec_encode(AVCodecContext *avctx, AVPacket *pkt)
 {
     MediaCodecEncContext *s = avctx->priv_data;
@@ -1526,6 +1559,8 @@ static int mediacodec_encode(AVCodecContext *avctx, AVPacket *pkt)
     // 2. Got a packet success
     // 3. No AVFrame is available yet (don't return if get_frame return EOF)
     while (1) {
+        const int draining = s->eof_sent;
+
         if (s->bsf) {
             ret = av_bsf_receive_packet(s->bsf, pkt);
             if (!ret)
@@ -1535,6 +1570,8 @@ static int mediacodec_encode(AVCodecContext *avctx, AVPacket *pkt)
         }
 
         ret = mediacodec_receive(avctx, pkt);
+        if (!ret)
+            s->stuck_since = 0;
         if (s->bsf) {
             if (!ret || ret == AVERROR_EOF)
                 ret = av_bsf_send_packet(s->bsf, pkt);
@@ -1556,6 +1593,10 @@ static int mediacodec_encode(AVCodecContext *avctx, AVPacket *pkt)
         if (!ret)
             av_frame_unref(s->frame);
         else if (ret != AVERROR(EAGAIN))
+            return ret;
+
+        ret = mediacodec_check_progress(avctx, !ret && !draining);
+        if (ret < 0)
             return ret;
     }
 
@@ -1598,9 +1639,13 @@ static int mediacodec_receive_dummy_pkt(AVCodecContext *avctx, AVPacket *pkt)
     MediaCodecEncContext *s = avctx->priv_data;
     int ret;
 
+    s->stuck_since = 0;
     do {
         ret = mediacodec_receive(avctx, pkt);
+        if (ret == AVERROR(EAGAIN) && mediacodec_check_progress(avctx, 0) < 0)
+            return AVERROR_EXTERNAL;
     } while (ret == AVERROR(EAGAIN));
+    s->stuck_since = 0;
 
     if (ret == AVERROR_EOF) {
         /* Happens with a few sizes, for example when Qualcomm's HEVC encoder scales
