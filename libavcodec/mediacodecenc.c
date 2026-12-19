@@ -115,9 +115,12 @@ typedef struct MediaCodecEncContext {
     int scale_height;
     int rotation;
     int flip;           // FLIP_*
-    /* Where the picture starts inside the coded one */
-    int shift_x;
-    int shift_y;
+    /* The part of the coded picture that is not padding. The size is 0 if the codec
+     * takes care of that. */
+    int crop_left;
+    int crop_top;
+    int crop_width;
+    int crop_height;
     /* Layout of the input buffers, the stride in bytes */
     int stride;
     int slice_height;
@@ -256,20 +259,14 @@ static int mediacodec_init_bsf(AVCodecContext *avctx)
     char opts[256] = {0};
     char str[320] = {0};
     int ret;
-    int crop_left   = s->shift_x;
-    int crop_top    = s->shift_y;
+    int crop_left   = s->crop_left;
+    int crop_top    = s->crop_top;
     int crop_right  = s->width  - s->in_width;
     int crop_bottom = s->height - s->in_height;
 
-    if (crop_left || crop_top) {
-        crop_right  = FFALIGN(avctx->width,  16) - avctx->width  - crop_left;
-        crop_bottom = FFALIGN(avctx->height, 16) - avctx->height - crop_top;
-    }
-
-    if (avctx->codec_id == AV_CODEC_ID_H264 && (crop_right < 0 || crop_bottom < 0)) {
-        av_log(avctx, AV_LOG_ERROR, "The encoder would cut off a part of the picture, because it "
-               "rotates the padding of the source as well. Scale it a little to avoid that\n");
-        return AVERROR(ENOSYS);
+    if (s->crop_width) {
+        crop_right  = FFALIGN(s->crop_width,  16) - avctx->width  - crop_left;
+        crop_bottom = FFALIGN(s->crop_height, 16) - avctx->height - crop_top;
     }
 
     if (metadata_bsf && (crop_left || crop_top))
@@ -770,10 +767,11 @@ static void mediacodec_init_transform(AVCodecContext *avctx)
         s->scale_width  = width;
         s->scale_height = height;
     } else if ((s->rotation || s->flip) && hwctx->buffer_width) {
-        /* Without scaling, the codec rotates and flips the whole buffer with the
-         * padding around the picture, usually to the right and below. If that gets
-         * to the left or above, an equal part of the picture is out of sight. It is
-         * still in the stream though, only the crop window is wrong. */
+        /* The decoder's buffers can have padding around the picture, usually to the
+         * right and below. Some codecs rotate it along with the picture but then crop
+         * as if it was still there, so that a part of the picture is out of sight.
+         * Pass all of it off as the picture, then every codec does the same, and crop
+         * it here. This also avoids sizes that the codec cannot rotate. */
         int left   = hwctx->crop_left;
         int top    = hwctx->crop_top;
         int right  = hwctx->buffer_width  - s->in_width  - left;
@@ -786,8 +784,14 @@ static void mediacodec_init_transform(AVCodecContext *avctx)
             right  = top;
             top    = tmp;
         }
-        s->shift_x = FFMAX(s->flip ? right : left, 0);
-        s->shift_y = FFMAX(top, 0);
+        if (left > 0 || top > 0 || right > 0 || bottom > 0) {
+            s->in_width    = hwctx->buffer_width;
+            s->in_height   = hwctx->buffer_height;
+            s->crop_left   = s->flip ? right : left;
+            s->crop_top    = top;
+            s->crop_width  = avctx->width  + left + right;
+            s->crop_height = avctx->height + top + bottom;
+        }
     }
 }
 
@@ -1639,8 +1643,10 @@ static int mediacodec_borrow_extradata(AVCodecContext *avctx)
     helper_s->scale_height = s->scale_height;
     helper_s->rotation     = s->rotation;
     helper_s->flip         = s->flip;
-    helper_s->shift_x      = s->shift_x;
-    helper_s->shift_y      = s->shift_y;
+    helper_s->crop_left    = s->crop_left;
+    helper_s->crop_top     = s->crop_top;
+    helper_s->crop_width   = s->crop_width;
+    helper_s->crop_height  = s->crop_height;
     helper->flags    |= AV_CODEC_FLAG_GLOBAL_HEADER;
     helper->pix_fmt   = ((AVHWFramesContext *)avctx->hw_frames_ctx->data)->sw_format;
     helper->width     = avctx->width;
@@ -1665,7 +1671,10 @@ static int mediacodec_borrow_extradata(AVCodecContext *avctx)
 
 end:
     if (ret < 0)
-        av_log(avctx, AV_LOG_ERROR, "Test picture failed, %s\n", av_err2str(ret));
+        av_log(avctx, AV_LOG_ERROR, s->scale_width || s->rotation || s->flip ?
+               "The encoder cannot turn %dx%d into %dx%d, %s\n" :
+               "The encoder failed at a test picture, from %dx%d to %dx%d, %s\n",
+               s->in_width, s->in_height, avctx->width, avctx->height, av_err2str(ret));
     avcodec_free_context(&helper);
     return ret;
 }
