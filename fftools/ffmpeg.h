@@ -943,12 +943,14 @@ void ifile_close(InputFile **f);
  * without a copy in memory. Has to be called before the stream is used, it has no
  * effect if there is a reason against it.
  *
- * @param required the frames cannot be used in any other way
- * @param reason   why it is not possible, or NULL if it is
+ * @param use    a combination of ZERO_COPY_*
+ * @param reason why it is not possible, or NULL if it is
  * @return 1 if the user chose that the frames are copied to memory, so that there is no
  *         need to tell them, 0 otherwise
  */
-int ist_request_zero_copy(InputStream *ist, int required, const char **reason);
+int ist_request_zero_copy(InputStream *ist, int use, const char **reason);
+#define ZERO_COPY_REQUIRED 1    ///< the frames cannot be used in any other way
+#define ZERO_COPY_GPU      2    ///< they go through a filter that takes any size
 
 int ist_use(InputStream *ist, int decoding_needed,
             const ViewSpecifier *vs, SchedulerNode *src);

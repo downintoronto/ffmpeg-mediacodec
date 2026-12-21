@@ -105,8 +105,7 @@ typedef struct DemuxStream {
 
     /* The frames of a MediaCodec decoder go straight to an encoder, because we chose so */
     int                      zero_copy;
-#define ZERO_COPY_OPTIONAL  1
-#define ZERO_COPY_REQUIRED  2
+    int                      zero_copy_required;
     // how to open the decoder if that does not work out
     AVDictionary            *memory_opts;
     char                     dec_name[16];
@@ -1064,7 +1063,7 @@ void ifile_close(InputFile **pf)
 
 /* What in the source is against passing its frames to an encoder without a copy.
  * If they are required, there is no point in being careful. */
-static const char *zero_copy_obstacle(InputStream *ist, int required)
+static const char *zero_copy_obstacle(InputStream *ist, int use)
 {
     Demuxer      *d = demuxer_from_ifile(ist->file);
     DemuxStream *ds = ds_from_ist(ist);
@@ -1075,7 +1074,7 @@ static const char *zero_copy_obstacle(InputStream *ist, int required)
     if (d->f.ctx->iformat->flags & AVFMT_NOTIMESTAMPS)
         return "the input has no timestamps";
     /* An encoder cannot follow then, and nothing tells in advance */
-    if (!required && (d->f.ctx->iformat->flags & AVFMT_TS_DISCONT || !strcmp(d->f.ctx->iformat->name, "concat")))
+    if (!use && (d->f.ctx->iformat->flags & AVFMT_TS_DISCONT || !strcmp(d->f.ctx->iformat->name, "concat")))
         return "the size may change in this type of input, use -zero_copy 1 if it does not";
 
     sd = av_packet_side_data_get(ist->par->coded_side_data, ist->par->nb_coded_side_data,
@@ -1093,14 +1092,14 @@ static const char *zero_copy_obstacle(InputStream *ist, int required)
         if (fabs(theta - 90 * round(theta / 90)) >= 1.0)
             return "the input has to be rotated by an odd angle";
         /* Not all encoders that can rotate take other sizes */
-        if ((m[0] <= 0 || m[4] <= 0) && (ist->par->width % 8 || ist->par->height % 8))
+        if (!(use & ZERO_COPY_GPU) && (m[0] <= 0 || m[4] <= 0) && (ist->par->width % 8 || ist->par->height % 8))
             return "the input has to be rotated, and its size is not divisible by 8";
     }
 
     return NULL;
 }
 
-int ist_request_zero_copy(InputStream *ist, int required, const char **reason)
+int ist_request_zero_copy(InputStream *ist, int use, const char **reason)
 {
     DemuxStream *ds = ds_from_ist(ist);
     const AVDictionaryEntry *chosen = av_dict_get(ds->decoder_opts, "zero_copy", NULL, 0);
@@ -1125,9 +1124,10 @@ int ist_request_zero_copy(InputStream *ist, int required, const char **reason)
         return 1;
     }
 
-    *reason = zero_copy_obstacle(ist, required);
+    *reason = zero_copy_obstacle(ist, use);
     if (!*reason) {
-        ds->zero_copy           = required ? ZERO_COPY_REQUIRED : ZERO_COPY_OPTIONAL;
+        ds->zero_copy           = 1;
+        ds->zero_copy_required  = !!(use & ZERO_COPY_REQUIRED);
         ds->dec_opts.hwaccel_id = HWACCEL_NONE;     // the decoder needs no device
     }
 
@@ -1140,7 +1140,7 @@ static int ist_leave_zero_copy(InputStream *ist)
 {
     DemuxStream *ds = ds_from_ist(ist);
 
-    if (ds->zero_copy == ZERO_COPY_REQUIRED) {
+    if (ds->zero_copy_required) {
         av_log(ist, AV_LOG_ERROR, "The video goes to more than one output, but a MediaCodec "
                "filter of the first one only works if it is the only one.\n");
         return AVERROR(EINVAL);
@@ -1293,7 +1293,7 @@ int ist_use(InputStream *ist, int decoding_needed,
                 ret = av_dict_set(&ds->decoder_opts, "zero_copy", "1", 0);
             if (ret < 0)
                 return ret;
-            if (ds->zero_copy == ZERO_COPY_OPTIONAL)
+            if (!ds->zero_copy_required)
                 ds->dec_opts.fallback_opts = ds->memory_opts;
         }
 
