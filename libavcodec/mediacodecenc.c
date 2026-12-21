@@ -106,7 +106,7 @@ typedef struct MediaCodecEncContext {
     int zero_copy;
     int attached;
     int eos;
-    int64_t nb_rendered;
+    int64_t nb_sent;
     int64_t nb_collected;
     int64_t stuck_since;    // 0 if it is not
     int64_t nb_packets;
@@ -1268,14 +1268,17 @@ static int mediacodec_check_frame_count(AVCodecContext *avctx)
         av_log(avctx, AV_LOG_INFO, "%"PRId64" of %"PRId64" frames are B-frames. The encoder decides "
                "where it uses them.\n", s->nb_b_frames, s->nb_packets);
 
-    if (!s->zero_copy || s->nb_packets == s->nb_rendered)
+    if (s->is_helper || s->nb_packets == s->nb_sent)
         return AVERROR_EOF;
 
-    av_log(avctx, AV_LOG_ERROR, "The encoder got %"PRId64" frames, but only %"PRId64
-           " came out of it\n", s->nb_rendered, s->nb_packets);
-    s->nb_rendered = s->nb_packets;     // report it once
+    /* Android gives a process a few seconds to fetch what the codec has finished. Without
+     * zero-copy it could also be the rate control of an encoder that drops frames. */
+    av_log(avctx, s->zero_copy ? AV_LOG_ERROR : AV_LOG_WARNING, "The encoder got %"PRId64" frames, but "
+           "%"PRId64" came out of it. Some get lost if the process is stopped for a while, for example "
+           "with Ctrl+Z\n", s->nb_sent, s->nb_packets);
+    s->nb_sent = s->nb_packets;         // report it once
 
-    return AVERROR_EXTERNAL;
+    return s->zero_copy ? AVERROR_EXTERNAL : AVERROR_EOF;
 }
 
 static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
@@ -1437,7 +1440,7 @@ static void wait_for_frames(AVCodecContext *avctx)
     int64_t last = -1;
 
     ff_mutex_lock(&s->output_mutex);
-    while (!s->encode_status && s->nb_collected < s->nb_rendered && s->nb_collected != last) {
+    while (!s->encode_status && s->nb_collected < s->nb_sent && s->nb_collected != last) {
         const int64_t end = av_gettime() + LAST_FRAME_WAIT_US;
         const struct timespec ts = { .tv_sec = end / 1000000, .tv_nsec = end % 1000000 * 1000 };
 
@@ -1474,8 +1477,8 @@ static int mediacodec_render(AVCodecContext *avctx, const AVFrame *frame)
     }
 
     /* The codec does not say so if it cannot use the pictures */
-    if (!s->nb_packets && s->nb_rendered >= MAX_FRAMES_WITHOUT_OUTPUT) {
-        av_log(avctx, AV_LOG_ERROR, "No output after %"PRId64" frames\n", s->nb_rendered);
+    if (!s->nb_packets && s->nb_sent >= MAX_FRAMES_WITHOUT_OUTPUT) {
+        av_log(avctx, AV_LOG_ERROR, "No output after %"PRId64" frames\n", s->nb_sent);
         return AVERROR_EXTERNAL;
     }
 
@@ -1491,7 +1494,7 @@ static int mediacodec_render(AVCodecContext *avctx, const AVFrame *frame)
                av_ts2timestr(frame->pts, &avctx->time_base), av_err2str(ret));
     if (ret < 0)
         return ret;
-    s->nb_rendered++;
+    s->nb_sent++;
 
     return 0;
 }
@@ -1524,6 +1527,7 @@ static int mediacodec_send(AVCodecContext *avctx,
         ff_dts_gen_record_pts(&s->dts_gen, frame->pts);
         if (frame->data[3])
             av_mediacodec_release_buffer((AVMediaCodecBuffer *)frame->data[3], 1);
+        s->nb_sent++;
         return 0;
     }
 
@@ -1555,6 +1559,8 @@ static int mediacodec_send(AVCodecContext *avctx,
     }
 
     ff_AMediaCodec_queueInputBuffer(codec, index, 0, input_size, pts, flags);
+    if (frame)
+        s->nb_sent++;
     return 0;
 }
 
@@ -1720,7 +1726,7 @@ static int mediacodec_forget_dummy(AVCodecContext *avctx, const FFAMediaFormat *
          * the second keyframe on, frames refer to some that do not exist. */
         ret = mediacodec_restart(avctx, format);
         ff_dts_gen_reset(&s->dts_gen);
-        s->nb_packets = s->nb_b_frames = 0;
+        s->nb_packets = s->nb_b_frames = s->nb_sent = 0;
     }
     av_bsf_flush(s->bsf);
 
@@ -1918,7 +1924,7 @@ static av_cold void mediacodec_flush(AVCodecContext *avctx)
 
     av_fifo_reset2(s->input_index);
     av_fifo_reset2(s->async_output);
-    s->nb_rendered = s->nb_collected = s->nb_packets = s->nb_b_frames = 0;
+    s->nb_sent = s->nb_collected = s->nb_packets = s->nb_b_frames = 0;
     s->encode_status = 0;
 
     ff_cond_signal(&s->output_cond);
