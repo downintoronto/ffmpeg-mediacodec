@@ -3283,6 +3283,22 @@ static const char *unknown_if_null(const char *str)
     return str ? str : "unknown";
 }
 
+/* gpu_mediacodec scales any size to that of its output. Does it get the frames as they are? */
+static int input_takes_any_size(const InputFilter *ifilter)
+{
+    const AVFilterContext *filter = ifilter->filter;
+
+    while (filter->nb_outputs == 1 && filter->outputs[0]) {
+        filter = filter->outputs[0]->dst;
+        if (!strcmp(filter->filter->name, "gpu_mediacodec"))
+            return 1;
+        if (av_strstart(filter->filter->name, "scale_", NULL) || av_strstart(filter->filter->name, "transpose_", NULL))
+            break;
+    }
+
+    return 0;
+}
+
 static int send_frame(FilterGraph *fg, FilterGraphThread *fgt,
                       InputFilter *ifilter, AVFrame *frame, int force_reinit)
 {
@@ -3347,10 +3363,18 @@ static int send_frame(FilterGraph *fg, FilterGraphThread *fgt,
         (ifp->hw_frames_ctx && ifp->hw_frames_ctx->data != frame->hw_frames_ctx->data))
         need_reinit |= HWACCEL_CHANGED;
 
+    if (need_reinit && !(need_reinit & MATRIX_CHANGED) && fgt->graph && ifp->hw_frames_ctx && frame->hw_frames_ctx &&
+        ifp->format == AV_PIX_FMT_MEDIACODEC && input_takes_any_size(ifilter)) {
+        ret = ifilter_parameters_from_frame(ifilter, frame);
+        if (ret < 0)
+            return ret;
+        need_reinit = 0;
+    }
+
     if (need_reinit & HWACCEL_CHANGED && fgt->graph && ifp->hw_frames_ctx &&
         ifp->format == AV_PIX_FMT_MEDIACODEC) {
         av_log(fg, AV_LOG_ERROR, "The size of the video changes from %dx%d to %dx%d, which a MediaCodec "
-               "encoder cannot follow with zero-copy. Use -zero_copy 0 for the input.\n",
+               "encoder cannot follow with zero-copy. Use -zero_copy 0 for the input, or the filter gpu_mediacodec.\n",
                ifp->width, ifp->height, frame->width, frame->height);
         return AVERROR_INPUT_CHANGED;
     }
