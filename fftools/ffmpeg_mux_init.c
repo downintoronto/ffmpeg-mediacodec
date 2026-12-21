@@ -1036,12 +1036,13 @@ static int have_gpu_filter(void)
 static int choose_zero_copy(MuxStream *ms, char **filters,
                             enum VideoSyncMethod vsync_method)
 {
+    static const char *const on_gpu[] = { "crop", "hflip", "scale", "transpose", "vflip" };
     OutputStream       *ost = &ms->ost;
     AVCodecContext *enc_ctx = ost->enc->enc_ctx;
     const AVPixFmtDescriptor *desc;
     const char *reason = NULL;
     MediaCodecFilters found;
-    char buf[128];
+    char buf[160];
     int convert, quiet = 0;
     int64_t ndk = -1;
 
@@ -1060,7 +1061,11 @@ static int choose_zero_copy(MuxStream *ms, char **filters,
     if (!is_mediacodec(enc_ctx->codec)) {
         reason = "the encoder is not a MediaCodec one";
     } else if (found.blocker[0]) {
-        snprintf(buf, sizeof(buf), "the filter %s needs them there", found.blocker);
+        int gpu = 0;
+        for (int i = 0; i < FF_ARRAY_ELEMS(on_gpu); i++)
+            gpu |= !strcmp(found.blocker, on_gpu[i]) && avfilter_get_by_name("gpu_mediacodec");
+        snprintf(buf, sizeof(buf), "the filter %s needs them there%s", found.blocker,
+                 gpu ? ", the filter gpu_mediacodec does the same on the GPU" : "");
         reason = buf;
     } else if (enc_ctx->width || enc_ctx->height) {
         reason = "-s is used instead of the filter scale_mediacodec";
