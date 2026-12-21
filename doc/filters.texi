@@ -29242,6 +29242,7 @@ The steps are done in this order: crop, rotate, flip, scale, shader. If nothing 
 there is no shader, the pixels are copied exactly.
 
 If the size of the video changes midway, it is scaled to the size of the output like before.
+Frames can be repeated, for example for a constant frame rate.
 
 This filter needs OpenGL ES 3.0 with the extension @code{GL_EXT_YUV_target}. FFmpeg needs to
 be configured with @code{--enable-mediacodec}, and the headers of EGL and OpenGL ES have to be

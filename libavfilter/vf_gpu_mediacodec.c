@@ -237,17 +237,26 @@ typedef struct GPURenderer {
     AVCond  cond;
     int nb_images;                      // that have arrived but were not acquired
 
-    /* What the GPU still reads, the oldest first */
-    struct {
+    /* What the GPU may still read, the oldest first. The newest one stays until the next
+     * arrives, so that it can be drawn again. */
+    struct PendingImage {
         AImage *image;
         EGLImageKHR egl_image;
         GLuint tex;
+        int crop_left, crop_top;
         EGLSyncKHR sync;
     } pending[MAX_PENDING];
     int nb_pending;
+    uint64_t last_number;               // of the newest one, see SourceFrame
 
     int64_t first_timestamp, nb_frames;
 } GPURenderer;
+
+/* What the frames of the output refer to */
+typedef struct SourceFrame {
+    AVFrame *frame;
+    uint64_t number;                    // to recognize a frame that is rendered twice
+} SourceFrame;
 
 typedef struct GPUMediaCodecContext {
     const AVClass *class;
@@ -262,6 +271,8 @@ typedef struct GPUMediaCodecContext {
     float shader_param;
     int bits, dither;
     int surface;
+
+    uint64_t nb_frames;
 } GPUMediaCodecContext;
 
 static const AVClass renderer_class = {
@@ -1123,24 +1134,68 @@ static void draw_picture(GPURenderer *r, int crop_left, int crop_top)
     }
 }
 
+/* Draw the picture that arrived last into the window of the consumer */
+static int draw_newest(GPURenderer *r, int64_t timestamp)
+{
+    struct PendingImage *newest = &r->pending[r->nb_pending - 1];
+    EGLint error;
+
+    bind_texture(r, 0, GL_TEXTURE_EXTERNAL_OES, newest->tex);
+    if (r->shader) {
+        if (!r->nb_frames)
+            r->first_timestamp = timestamp;
+        r->gl.UseProgram(r->custom.id);
+        r->gl.Uniform1f(r->custom.time, (timestamp - r->first_timestamp) / 1e9);
+        r->gl.Uniform1f(r->custom.frame, r->nb_frames);
+    }
+    draw_picture(r, newest->crop_left, newest->crop_top);
+    error = r->gl.GetError();
+
+    if (newest->sync != EGL_NO_SYNC_KHR)
+        r->egl.DestroySyncKHR(r->display, newest->sync);
+    newest->sync = r->egl.CreateSyncKHR(r->display, EGL_SYNC_FENCE_KHR, NULL);
+    if (error) {
+        av_log(r, AV_LOG_ERROR, "Drawing failed, OpenGL ES error 0x%x\n", error);
+        return AVERROR_EXTERNAL;
+    }
+
+    r->egl.PresentationTimeANDROID(r->display, r->surface, timestamp);
+    if (!r->egl.SwapBuffers(r->display, r->surface)) {
+        av_log(r, AV_LOG_ERROR, "Cannot pass the picture on, EGL error 0x%x\n", r->egl.GetError());
+        return AVERROR_EXTERNAL;
+    }
+    r->nb_frames++;
+
+    return 0;
+}
+
 static int renderer_render(AVHWFramesContext *frames, const AVFrame *frame, int64_t timestamp)
 {
     static const EGLint image_attributes[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
     GPURenderer *r = frames->user_opaque;
-    const AVFrame *src = (const AVFrame *)frame->data[0];
+    const SourceFrame *source = (const SourceFrame *)frame->data[0];
+    const AVFrame *src = source->frame;
     AVHWFramesContext *src_frames = (AVHWFramesContext *)src->hw_frames_ctx->data;
     const AVMediaCodecFramesContext *src_hwctx = src_frames->hwctx;
     AHardwareBuffer *buffer = NULL;
     AImageCropRect crop = { 0 };
     AImage *image = NULL;
     EGLImageKHR egl_image;
-    EGLSyncKHR sync;
     GLuint tex;
-    EGLint error;
     int fence = -1, ret;
 
     if (!r->image_reader)
         return AVERROR(EINVAL);
+
+    /* The decoder renders each picture once, but we still have the last one */
+    if (r->nb_pending && source->number == r->last_number) {
+        ret = make_current(r);
+        if (ret < 0)
+            return ret;
+        ret = draw_newest(r, timestamp);
+        restore_current(r);
+        return ret;
+    }
 
     ret = src_hwctx->render(src_frames, src, timestamp);
     if (ret < 0)
@@ -1166,27 +1221,26 @@ static int renderer_render(AVHWFramesContext *frames, const AVFrame *frame, int6
     /* The GPU has to wait until the picture is complete, we do not */
     if (fence >= 0) {
         const EGLint attributes[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence, EGL_NONE };
-        sync = r->egl.CreateSyncKHR(r->display, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
+        EGLSyncKHR sync = r->egl.CreateSyncKHR(r->display, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
         if (sync != EGL_NO_SYNC_KHR) {          // it owns the fence now
             r->egl.WaitSyncKHR(r->display, sync, 0);
             r->egl.DestroySyncKHR(r->display, sync);
         } else {
             close(fence);
         }
-        fence = -1;
     }
 
     ret = set_source(r, src_hwctx->picture_width  ? src_hwctx->picture_width  : src->width,
                      src_hwctx->picture_height ? src_hwctx->picture_height : src->height, src->colorspace);
     if (ret < 0)
-        goto end;
+        goto fail;
 
     egl_image = r->egl.CreateImageKHR(r->display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
                                       r->egl.GetNativeClientBufferANDROID(buffer), image_attributes);
     if (egl_image == EGL_NO_IMAGE_KHR) {
         av_log(r, AV_LOG_ERROR, "The GPU cannot use the picture, error 0x%x\n", r->egl.GetError());
         ret = AVERROR_EXTERNAL;
-        goto end;
+        goto fail;
     }
     r->gl.GenTextures(1, &tex);
     bind_texture(r, 0, GL_TEXTURE_EXTERNAL_OES, tex);
@@ -1194,38 +1248,22 @@ static int renderer_render(AVHWFramesContext *frames, const AVFrame *frame, int6
     r->gl.TexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     r->gl.TexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
-    if (r->shader) {
-        if (!r->nb_frames)
-            r->first_timestamp = timestamp;
-        r->gl.UseProgram(r->custom.id);
-        r->gl.Uniform1f(r->custom.time, (timestamp - r->first_timestamp) / 1e9);
-        r->gl.Uniform1f(r->custom.frame, r->nb_frames);
-    }
-    draw_picture(r, crop.left, crop.top);
-    error = r->gl.GetError();
-    if (error) {
-        av_log(r, AV_LOG_ERROR, "Drawing failed, OpenGL ES error 0x%x\n", error);
-        ret = AVERROR_EXTERNAL;
-    }
-
-    r->pending[r->nb_pending].image     = image;
-    r->pending[r->nb_pending].egl_image = egl_image;
-    r->pending[r->nb_pending].tex       = tex;
-    r->pending[r->nb_pending++].sync    = r->egl.CreateSyncKHR(r->display, EGL_SYNC_FENCE_KHR, NULL);
-    image = NULL;
-    if (ret >= 0) {
-        r->egl.PresentationTimeANDROID(r->display, r->surface, timestamp);
-        if (!r->egl.SwapBuffers(r->display, r->surface)) {
-            av_log(r, AV_LOG_ERROR, "Cannot pass the picture on, EGL error 0x%x\n", r->egl.GetError());
-            ret = AVERROR_EXTERNAL;
-        }
-        r->nb_frames++;
-    }
-
-end:
+    r->last_number = source->number;
+    r->pending[r->nb_pending++] = (struct PendingImage) {
+        .image     = image,
+        .egl_image = egl_image,
+        .tex       = tex,
+        .crop_left = crop.left,
+        .crop_top  = crop.top,
+        .sync      = EGL_NO_SYNC_KHR,
+    };
+    ret = draw_newest(r, timestamp);
     restore_current(r);
-    if (image)
-        r->image.deleteAsync(image, -1);
+    return ret;
+
+fail:
+    restore_current(r);
+    r->image.deleteAsync(image, -1);
     return ret;
 }
 
@@ -1549,17 +1587,20 @@ fail:
 
 static void free_source_frame(void *opaque, uint8_t *data)
 {
-    AVFrame *frame = (AVFrame *)data;
-    av_frame_free(&frame);
+    SourceFrame *source = (SourceFrame *)data;
+    av_frame_free(&source->frame);
+    av_free(source);
 }
 
 static int filter_frame(AVFilterLink *inlink, AVFrame *in)
 {
     AVFilterLink *outlink = inlink->dst->outputs[0];
+    GPUMediaCodecContext *s = inlink->dst->priv;
     AVFrame *out = av_frame_alloc();
+    SourceFrame *source = av_malloc(sizeof(*source));
     int ret = AVERROR(ENOMEM);
 
-    if (!out)
+    if (!out || !source)
         goto fail;
     ret = av_frame_copy_props(out, in);
     if (ret < 0)
@@ -1572,16 +1613,19 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
 
     out->hw_frames_ctx = av_buffer_ref(ff_filter_link(outlink)->hw_frames_ctx);
     if (out->hw_frames_ctx)
-        out->buf[0] = av_buffer_create((uint8_t *)in, sizeof(*in), free_source_frame, NULL, AV_BUFFER_FLAG_READONLY);
+        out->buf[0] = av_buffer_create((uint8_t *)source, sizeof(*source), free_source_frame, NULL, AV_BUFFER_FLAG_READONLY);
     if (!out->buf[0]) {
         ret = AVERROR(ENOMEM);
         goto fail;
     }
-    out->data[0] = (uint8_t *)in;       // what renderer_render() draws
+    source->frame  = in;
+    source->number = s->nb_frames++;
+    out->data[0]   = (uint8_t *)source; // what renderer_render() draws
 
     return ff_filter_frame(outlink, out);
 
 fail:
+    av_free(source);
     av_frame_free(&out);
     av_frame_free(&in);
     return ret;
