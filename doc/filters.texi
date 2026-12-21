@@ -29219,13 +29219,158 @@ Below is a description of the currently available MediaCodec video filters.
 To enable compilation of these filters you need to configure FFmpeg with
 @code{--enable-mediacodec}.
 
-These filters do not process any picture. They tell the MediaCodec encoder at the
-end of the filter chain what to do, and it does that while encoding. So they cost
-next to nothing, but they need frames that a MediaCodec decoder passes on without
-copying them to memory, and an encoder with these abilities, such as the ones of
-Qualcomm. Encoding fails right at the start if the encoder cannot do it.
+These filters need frames that a MediaCodec decoder passes on without copying them to
+memory, and a MediaCodec encoder at the end of the filter chain. With @command{ffmpeg}, this
+happens on its own if nothing else in between needs the pictures.
 
-With @command{ffmpeg}, set the option @option{zero_copy} of the decoder to 1.
+@code{scale_mediacodec} and @code{transpose_mediacodec} do not process any picture. They tell
+the encoder what to do, and it does that while encoding. So they cost next to nothing, but
+they need an encoder with these abilities, such as the ones of Qualcomm. Encoding fails right
+at the start if the encoder cannot do it. @code{gpu_mediacodec} does the work itself.
+
+@anchor{gpu_mediacodec}
+@section gpu_mediacodec
+
+Crop, rotate, flip and scale the frames of a MediaCodec decoder on the GPU, and run shaders
+on them, without a copy in memory. The output has to go to a MediaCodec encoder.
+
+In contrast to @ref{scale_mediacodec} and @code{transpose_mediacodec}, which leave the work
+to the encoder, this filter does not depend on what the encoder can do. It is the only way to
+crop, to make the video larger, or to encode 10-bit video in 8 bits without a copy in memory.
+
+The steps are done in this order: crop, rotate, flip, scale, shader. If nothing is scaled and
+there is no shader, the pixels are copied exactly.
+
+If the size of the video changes midway, it is scaled to the size of the output like before.
+
+This filter needs OpenGL ES 3.0 with the extension @code{GL_EXT_YUV_target}. FFmpeg needs to
+be configured with @code{--enable-mediacodec}, and the headers of EGL and OpenGL ES have to be
+installed.
+
+It accepts the following options:
+
+@table @option
+@item w
+@item h
+Set the size of the output. The expressions are the same as for the @ref{scale} filter, where
+the input is the cropped and rotated video. Odd results are rounded up. The default is the
+size of the input.
+
+@item force_original_aspect_ratio
+@item force_divisible_by
+The same as in the @ref{scale} filter. The default for @option{force_divisible_by} is 2.
+
+@item crop_w
+@item crop_h
+Set the size of the area to use, in pixels of the input. The default is all of it.
+
+@item crop_x
+@item crop_y
+Set the position of its top left corner. The default is an area in the middle.
+
+These four options are expressions that can contain the size of the input @var{iw} and
+@var{ih}, the size of the area @var{cw} and @var{ch}, and the sample aspect ratio @var{sar}.
+The results are rounded down to even numbers.
+
+@item rotate
+Rotate clockwise by 0, 90, 180 or 270 degrees, or counterclockwise with negative values.
+
+@item hflip
+@item vflip
+Flip horizontally or vertically, after rotating.
+
+@item scaler
+Set how to scale.
+@table @samp
+@item lanczos
+Sharp. This is the default.
+@item spline36
+Sharp, with weaker halos around edges.
+@item bilinear
+Softer and faster.
+@end table
+
+@item shader
+Set a shader to run on the scaled video. It can be one of these, or a file:
+@table @samp
+@item gray
+Remove the colors.
+@item invert
+Invert the colors.
+@item sharpen
+Sharpen by the strength in @option{param}.
+@end table
+
+The file has to define a function in GLSL ES 3.00 that returns the color of a pixel:
+@example
+vec4 process(vec2 uv)
+@end example
+
+@var{uv} is its position, from 0,0 in the top left corner to 1,1. The function can read the
+video at any position with @code{vec4 pixel(vec2 uv)}. Colors are R'G'B' between 0 and 1, in the
+color space of the video, without conversion to linear light. The alpha channel is ignored.
+These variables are available:
+@table @code
+@item vec2 size
+Size of the video in pixels
+@item vec2 texel
+Size of a pixel, so 1 divided by @code{size}
+@item float time
+Seconds since the first frame
+@item float frame
+Number of the frame, starting with 0
+@item float param
+Value of the option @option{param}
+@end table
+
+@item param
+Set a number for the shader. The default is 0.5.
+
+@item bits
+Set the bits per sample of the output, 8 or 10. The default @samp{same} is as many as in the
+input.
+
+@item dither
+Dither if the output has less bits than the input, so that no bands appear in smooth areas.
+Enabled by default.
+
+@item surface
+Set the format in which the encoder gets the video. This is meant for tests.
+@table @samp
+@item auto
+YUV if the GPU can draw into such windows, otherwise RGB. This is the default.
+@item yuv
+@item rgb
+@end table
+@end table
+
+@subsection Examples
+
+@itemize
+@item
+Scale to a height of 1080 pixels:
+@example
+ffmpeg -c:v hevc_mediacodec -i INPUT -vf gpu_mediacodec=-2:1080 -c:v hevc_mediacodec -b:v 5M OUTPUT
+@end example
+
+@item
+Remove black bars at the top and bottom:
+@example
+gpu_mediacodec=crop_h=1600
+@end example
+
+@item
+A shader that makes the video warmer, in @file{warm.glsl}:
+@example
+vec4 process(vec2 uv)
+@{
+    return pixel(uv) * vec4(1.0 + 0.1 * param, 1.0, 1.0 - 0.1 * param, 1.0);
+@}
+@end example
+@example
+gpu_mediacodec=shader=warm.glsl:param=0.8
+@end example
+@end itemize
 
 @anchor{scale_mediacodec}
 @section scale_mediacodec
@@ -29258,7 +29403,7 @@ down, often a factor of 8, and some of them fail with a few odd sizes.
 @item
 Encode 4K video in 1080p, without any picture in memory:
 @example
-ffmpeg -zero_copy 1 -c:v hevc_mediacodec -i INPUT -vf scale_mediacodec=1920:1080 -c:v hevc_mediacodec -b:v 5M OUTPUT
+ffmpeg -c:v hevc_mediacodec -i INPUT -vf scale_mediacodec=1920:1080 -c:v hevc_mediacodec -b:v 5M OUTPUT
 @end example
 
 @item
@@ -29286,7 +29431,7 @@ Encoders may need a width and height that are divisible by 8 for this.
 
 It can be combined with @code{scale_mediacodec}, in any order:
 @example
-ffmpeg -zero_copy 1 -c:v hevc_mediacodec -i INPUT -vf transpose_mediacodec=clock,scale_mediacodec=1080:1920 -c:v hevc_mediacodec -b:v 5M OUTPUT
+ffmpeg -c:v hevc_mediacodec -i INPUT -vf transpose_mediacodec=clock,scale_mediacodec=1080:1920 -c:v hevc_mediacodec -b:v 5M OUTPUT
 @end example
 
 @c man end MEDIACODEC VIDEO FILTERS

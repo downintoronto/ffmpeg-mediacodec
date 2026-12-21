@@ -2443,6 +2443,8 @@ HEADERS_LIST="
     dirent_h
     dxgidebug_h
     dxva_h
+    EGL_eglext_h
+    GLES3_gl3_h
     gsm_h
     io_h
     linux_dma_buf_h
@@ -4282,6 +4284,7 @@ libvmaf_cuda_filter_deps="libvmaf libvmaf_cuda ffnvcodec"
 zmq_filter_deps="libzmq"
 zoompan_filter_deps="swscale"
 zscale_filter_deps="libzimg const_nan"
+gpu_mediacodec_filter_deps="mediacodec EGL_eglext_h GLES3_gl3_h"
 scale_mediacodec_filter_deps="mediacodec"
 scale_vaapi_filter_deps="vaapi"
 scale_vt_filter_deps="videotoolbox VTPixelTransferSessionCreate"
@@ -7434,7 +7437,8 @@ enabled mbedtls           && { check_pkg_config mbedtls mbedtls mbedtls/x509_crt
                                check_lib mbedtls mbedtls/ssl.h mbedtls_ssl_init -lmbedtls -lmbedx509 -lmbedcrypto ||
                                die "ERROR: mbedTLS not found"; }
 enabled mediacodec        && { enabled jni || die "ERROR: mediacodec requires --enable-jni"; } &&
-                               add_compat android/binder.o
+                               add_compat android/binder.o &&
+                               check_headers EGL/eglext.h && check_headers GLES3/gl3.h
 enabled mmal              && { check_lib mmal interface/mmal/mmal.h mmal_port_connect -lmmal_core -lmmal_util -lmmal_vc_client -lbcm_host ||
                                { ! enabled cross_compile &&
                                  add_cflags -isystem/opt/vc/include/ -isystem/opt/vc/include/interface/vmcs_host/linux -isystem/opt/vc/include/interface/vcos/pthreads -fgnu89-inline &&

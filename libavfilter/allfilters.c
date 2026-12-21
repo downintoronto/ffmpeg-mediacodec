@@ -311,6 +311,7 @@ extern const FFFilter ff_vf_gainmap;
 extern const FFFilter ff_vf_gblur;
 extern const FFFilter ff_vf_gblur_vulkan;
 extern const FFFilter ff_vf_geq;
+extern const FFFilter ff_vf_gpu_mediacodec;
 extern const FFFilter ff_vf_gradfun;
 extern const FFFilter ff_vf_graphmonitor;
 extern const FFFilter ff_vf_grayworld;

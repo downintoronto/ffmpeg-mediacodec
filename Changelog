@@ -3,6 +3,7 @@ releases are sorted from youngest to oldest.
 
 version <next>:
 - scale_mediacodec and transpose_mediacodec filters
+- gpu_mediacodec filter
 
 
 version 9.1:
