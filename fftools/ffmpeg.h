@@ -953,6 +953,12 @@ void ifile_close(InputFile **f);
  *         need to tell them, 0 otherwise
  */
 int ist_request_zero_copy(InputStream *ist, int use, const char **reason);
+
+/**
+ * Whether the size of the video may change midway in this type of input. Nothing tells in
+ * advance if it does, but the user can.
+ */
+int ist_size_may_change(const InputStream *ist);
 #define ZERO_COPY_REQUIRED 1    ///< the frames cannot be used in any other way
 #define ZERO_COPY_GPU      2    ///< they go through a filter that takes any size
 

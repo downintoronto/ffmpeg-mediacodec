@@ -1061,6 +1061,18 @@ void ifile_close(InputFile **pf)
     av_freep(pf);
 }
 
+int ist_size_may_change(const InputStream *ist)
+{
+    const Demuxer      *d = demuxer_from_ifile(ist->file);
+    const DemuxStream *ds = (const DemuxStream *)ist;
+    const AVDictionaryEntry *chosen = av_dict_get(ds->decoder_opts, "zero_copy", NULL, 0);
+
+    if (chosen && !strcmp(chosen->value, "1"))
+        return 0;
+
+    return d->f.ctx->iformat->flags & AVFMT_TS_DISCONT || !strcmp(d->f.ctx->iformat->name, "concat");
+}
+
 /* What in the source is against passing its frames to an encoder without a copy.
  * If they are required, there is no point in being careful. */
 static const char *zero_copy_obstacle(InputStream *ist, int use)
@@ -1074,7 +1086,7 @@ static const char *zero_copy_obstacle(InputStream *ist, int use)
     if (d->f.ctx->iformat->flags & AVFMT_NOTIMESTAMPS)
         return "the input has no timestamps";
     /* An encoder cannot follow then, and nothing tells in advance */
-    if (!use && (d->f.ctx->iformat->flags & AVFMT_TS_DISCONT || !strcmp(d->f.ctx->iformat->name, "concat")))
+    if (!use && ist_size_may_change(ist))
         return "the size may change in this type of input, use -zero_copy 1 if it does not";
 
     sd = av_packet_side_data_get(ist->par->coded_side_data, ist->par->nb_coded_side_data,

@@ -1064,7 +1064,7 @@ static int choose_zero_copy(MuxStream *ms, char **filters,
     const char *reason = NULL;
     MediaCodecFilters found;
     char buf[160];
-    int convert, quiet = 0;
+    int convert, duplicate, resize, quiet = 0;
     int64_t ndk = -1;
 
     if (ost->type != AVMEDIA_TYPE_VIDEO || !ost->ist || !is_mediacodec(ost->ist->dec))
@@ -1077,6 +1077,9 @@ static int choose_zero_copy(MuxStream *ms, char **filters,
     desc    = av_pix_fmt_desc_get(ost->ist->par->format);
     convert = enc_ctx->codec_id == AV_CODEC_ID_H264 && found.bits != 8 &&
               (found.bits > 8 || desc && desc->comp[0].depth > 8);
+    /* The GPU can also draw a frame twice, and it takes any size */
+    duplicate = (vsync_method == VSYNC_CFR || vsync_method == VSYNC_VSCFR) && !(found.use & ZERO_COPY_GPU);
+    resize    = ist_size_may_change(ost->ist) && !found.use;
     av_opt_get_int(enc_ctx, "ndk_codec", AV_OPT_SEARCH_CHILDREN, &ndk);
 
     if (!is_mediacodec(enc_ctx->codec)) {
@@ -1090,25 +1093,29 @@ static int choose_zero_copy(MuxStream *ms, char **filters,
         reason = buf;
     } else if (enc_ctx->width || enc_ctx->height) {
         reason = "-s is used instead of the filter scale_mediacodec";
-    } else if (vsync_method == VSYNC_CFR || vsync_method == VSYNC_VSCFR) {
-        reason = "frames may have to be duplicated for a constant frame rate, see -fps_mode";
     } else if (enc_ctx->pix_fmt != AV_PIX_FMT_NONE && enc_ctx->pix_fmt != AV_PIX_FMT_MEDIACODEC) {
         reason = "-pix_fmt is used";
     } else if (!ndk) {
         reason = "the option ndk_codec of the encoder is 0";
-    } else if (convert && (!found.is_chain || !have_gpu_filter())) {
-        reason = "the encoder only takes 8-bit video";
+    } else if ((convert || duplicate || resize) && (!found.is_chain || !have_gpu_filter())) {
+        reason = convert   ? "the encoder only takes 8-bit video" :
+                 duplicate ? "frames may have to be duplicated for a constant frame rate, see -fps_mode" :
+                             "the size may change in this type of input, use -zero_copy 1 if it does not";
     }
 
     if (!reason)
-        quiet = ist_request_zero_copy(ost->ist, found.use | (convert ? ZERO_COPY_GPU : 0), &reason);
-    if (!reason && convert) {
-        char *with_gpu = av_asprintf("%s,gpu_mediacodec=bits=8", *filters);
+        quiet = ist_request_zero_copy(ost->ist, found.use | (convert || duplicate || resize ? ZERO_COPY_GPU : 0), &reason);
+    if (!reason && (convert || duplicate || resize)) {
+        char *with_gpu = av_asprintf("%s,gpu_mediacodec%s", *filters, convert ? "=bits=8" : "");
         if (!with_gpu)
             return AVERROR(ENOMEM);
         av_freep(filters);
         *filters = with_gpu;
-        av_log(ost, AV_LOG_WARNING, "The encoder only takes 8-bit video, so the GPU converts it.\n");
+        if (convert)
+            av_log(ost, AV_LOG_WARNING, "The encoder only takes 8-bit video, so the GPU converts it.\n");
+        else
+            av_log(ost, AV_LOG_VERBOSE, "The frames go through the GPU, %s\n", duplicate ?
+                   "so that they can be duplicated" : "in case their size changes");
     }
     if (!reason)
         return 0;
