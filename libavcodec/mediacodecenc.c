@@ -236,8 +236,12 @@ static void mediacodec_output_format(AVCodecContext *avctx)
     MediaCodecEncContext *s = avctx->priv_data;
     FFAMediaFormat *out_format = ff_AMediaCodec_getOutputFormat(s->codec);
 
-    if (!s->name)
+    if (!s->name) {
         s->name = ff_AMediaCodec_getName(s->codec);
+        if (s->name && (av_strstart(s->name, "c2.android.", NULL) || av_strstart(s->name, "OMX.google.", NULL)))
+            av_log(avctx, AV_LOG_WARNING, "The device has no hardware encoder for this, %s works in software. "
+                   "Other encoders are probably better at that\n", s->name);
+    }
     mediacodec_dump_format(avctx, out_format);
     ff_AMediaFormat_delete(out_format);
 }
