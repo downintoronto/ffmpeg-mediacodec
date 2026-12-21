@@ -739,18 +739,29 @@ static ssize_t mediacodec_dec_dequeue_output(MediaCodecDecContext *s, FFAMediaCo
     return output.index;
 }
 
-static int64_t get_frame_pts(const AVCodecContext *avctx, const MediaCodecDecContext *s,
-                             const FFAMediaCodecBufferInfo *info)
+/* The generic code has taken everything from the last packet, but that is rarely the one that
+ * this frame comes from. */
+static void set_frame_times(const AVCodecContext *avctx, const MediaCodecDecContext *s,
+                            const FFAMediaCodecBufferInfo *info, AVFrame *frame)
 {
-    /* The packet had none, see ff_mediacodec_dec_send() */
-    for (int i = 0; i < FFMIN(s->nb_made_up_pts, FF_ARRAY_ELEMS(s->made_up_pts)); i++)
-        if (s->made_up_pts[i] == info->presentationTimeUs)
-            return AV_NOPTS_VALUE;
+    const int nb_sent = FFMIN(s->nb_sent, FF_ARRAY_ELEMS(s->sent));
 
+    frame->pts = info->presentationTimeUs;
     if (avctx->pkt_timebase.num && avctx->pkt_timebase.den)
-        return av_rescale_q(info->presentationTimeUs, AV_TIME_BASE_Q, avctx->pkt_timebase);
+        frame->pts = av_rescale_q(frame->pts, AV_TIME_BASE_Q, avctx->pkt_timebase);
+    if (avctx->codec_type == AVMEDIA_TYPE_VIDEO)
+        frame->duration = 0;
 
-    return info->presentationTimeUs;
+    for (int i = 0; i < nb_sent; i++) {
+        const int n = (s->nb_sent - 1 - i) % FF_ARRAY_ELEMS(s->sent);   // the newest first
+        if (s->sent[n].pts != info->presentationTimeUs)
+            continue;
+        if (s->sent[n].made_up)
+            frame->pts = AV_NOPTS_VALUE;
+        if (avctx->codec_type == AVMEDIA_TYPE_VIDEO)
+            frame->duration = s->sent[n].duration;
+        break;
+    }
 }
 
 static void ff_mediacodec_dec_ref(MediaCodecDecContext *s)
@@ -1024,7 +1035,7 @@ static int mediacodec_wrap_hw_buffer(AVCodecContext *avctx,
     frame->format = avctx->pix_fmt;
     frame->sample_aspect_ratio = avctx->sample_aspect_ratio;
 
-    frame->pts = get_frame_pts(avctx, s, info);
+    set_frame_times(avctx, s, info, frame);
     frame->pkt_dts = AV_NOPTS_VALUE;
     frame->color_range = avctx->color_range;
     frame->color_primaries = avctx->color_primaries;
@@ -1130,7 +1141,7 @@ static int mediacodec_wrap_sw_audio_buffer(AVCodecContext *avctx,
      * on the last avpacket received which is not in sync with the frame:
      *   * N avpackets can be pushed before 1 frame is actually returned
      *   * 0-sized avpackets are pushed to flush remaining frames at EOS */
-    frame->pts = get_frame_pts(avctx, s, info);
+    set_frame_times(avctx, s, info, frame);
     frame->pkt_dts = AV_NOPTS_VALUE;
     frame->flags |= AV_FRAME_FLAG_KEY;
 
@@ -1178,7 +1189,7 @@ static int mediacodec_wrap_sw_video_buffer(AVCodecContext *avctx,
      * on the last avpacket received which is not in sync with the frame:
      *   * N avpackets can be pushed before 1 frame is actually returned
      *   * 0-sized avpackets are pushed to flush remaining frames at EOS */
-    frame->pts = get_frame_pts(avctx, s, info);
+    set_frame_times(avctx, s, info, frame);
     frame->pkt_dts = AV_NOPTS_VALUE;
 
     av_log(avctx, AV_LOG_TRACE,
@@ -1772,19 +1783,23 @@ static int mediacodec_dec_send_packet(AVCodecContext *avctx, MediaCodecDecContex
         if (pts == AV_NOPTS_VALUE && pkt->size) {
             /* Codecs need one to tell the frames apart, so make one up. It has to be
              * small, some drivers do not keep all bits. */
-            if (!s->nb_made_up_pts)
+            if (!s->warned_no_pts)
                 av_log(avctx, AV_LOG_VERBOSE, "The input has packets without a timestamp\n");
+            s->warned_no_pts = true;
             if (keep)
                 keep->unordered = true;
-            pts = s->last_sent_pts + 1;
-            s->made_up_pts[s->nb_made_up_pts++ % FF_ARRAY_ELEMS(s->made_up_pts)] = pts;
+            pts = s->nb_sent ? s->sent[(s->nb_sent - 1) % FF_ARRAY_ELEMS(s->sent)].pts + 1 : 1;
         } else if (pts == AV_NOPTS_VALUE) {     // the end of the stream
             pts = 0;
         } else if (pts && avctx->pkt_timebase.num && avctx->pkt_timebase.den) {
             pts = av_rescale_q(pts, avctx->pkt_timebase, AV_TIME_BASE_Q);
         }
-        if (pkt->size)
-            s->last_sent_pts = pts;
+        if (pkt->size) {
+            const int n = s->nb_sent++ % FF_ARRAY_ELEMS(s->sent);
+            s->sent[n].pts      = pts;
+            s->sent[n].duration = pkt->duration;
+            s->sent[n].made_up  = pkt->pts == AV_NOPTS_VALUE;
+        }
 
         if (need_draining) {
             uint32_t flags = ff_AMediaCodec_getBufferFlagEndOfStream(codec);
