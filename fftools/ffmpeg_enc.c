@@ -287,6 +287,8 @@ static int enc_reopen(void *opaque, const AVFrame *frame,
     if (ost->type == AVMEDIA_TYPE_AUDIO || ost->type == AVMEDIA_TYPE_VIDEO) {
         enc_ctx->time_base      = frame->time_base;
         enc_ctx->framerate      = fd->frame_rate_filter;
+        if (e->rate_scale.num)
+            enc_ctx->framerate  = av_mul_q(enc_ctx->framerate, e->rate_scale);
     }
 
     switch (enc_ctx->codec_type) {

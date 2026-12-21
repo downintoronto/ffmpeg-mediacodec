@@ -626,6 +626,10 @@ typedef struct Encoder {
     int                     flags2;
     int                     global_quality;
 
+    // The average frame rate of a source whose rate varies, divided by the one that filters
+    // and encoders see. 0 if it is constant or unknown.
+    AVRational rate_scale;
+
     // number of frames/samples sent to the encoder
     uint64_t                frames_encoded;
     uint64_t                samples_encoded;

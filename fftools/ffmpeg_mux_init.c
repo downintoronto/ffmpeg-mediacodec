@@ -1031,6 +1031,27 @@ static int have_gpu_filter(void)
     return ret >= 0;
 }
 
+/* If the frame rate of a video varies, everything after the demuxer sees its highest one. These
+ * encoders share out the bitrate by the rate that they are told, and use no B-frames if it is
+ * high. So tell them the average. */
+static void use_average_rate(OutputStream *ost, enum VideoSyncMethod vsync_method)
+{
+    AVRational highest, average;
+
+    if (ost->type != AVMEDIA_TYPE_VIDEO || !ost->ist || !is_mediacodec(ost->enc->enc_ctx->codec) ||
+        vsync_method == VSYNC_CFR || vsync_method == VSYNC_VSCFR || ost->ist->framerate.num)
+        return;
+
+    highest = av_guess_frame_rate(NULL, ost->ist->st, NULL);
+    average = ost->ist->st->avg_frame_rate;
+    if (highest.num > 0 && highest.den > 0 && average.num > 0 && average.den > 0 &&
+        av_q2d(average) < 0.95 * av_q2d(highest)) {
+        ost->enc->rate_scale = av_div_q(average, highest);
+        av_log(ost, AV_LOG_VERBOSE, "The frame rate varies, telling the encoder %.3f instead of %.3f fps\n",
+               av_q2d(average), av_q2d(highest));
+    }
+}
+
 /* If a MediaCodec decoder feeds a MediaCodec encoder, the frames can stay in the hardware.
  * Choose that if nothing speaks against it. */
 static int choose_zero_copy(MuxStream *ms, char **filters,
@@ -1219,6 +1240,7 @@ ost_bind_filter(const Muxer *mux, MuxStream *ms, OutputFilter *ofilter,
         ost->filter = ofilter;
         ret = ofilter_bind_enc(ofilter, ms->sch_idx_enc, &opts);
     } else {
+        use_average_rate(ost, vsync_method);
         ret = choose_zero_copy(ms, &filters, vsync_method);
         if (ret < 0) {
             av_freep(&filters);
