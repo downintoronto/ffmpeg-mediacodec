@@ -302,6 +302,9 @@ typedef struct MediaCodecDecQueue {
     AVFifo *input;      ///< int32_t
     AVFifo *output;     ///< MediaCodecDecOutput
     bool failed;
+    /* The codec reported an error. It turns down every call from then on, and its
+     * buffers are freed when it is stopped. */
+    bool stopped;
 
     /* The rest is for zero-copy */
     bool zero_copy;
@@ -421,7 +424,8 @@ static void queue_on_error(FFAMediaCodec *codec, void *userdata, int error, cons
      * they close it because they need no more of them. Whoever does need another
      * one gets an error from the decoder. */
     ff_mutex_lock(&q->mutex);
-    attached = q->attached;
+    attached   = q->attached;
+    q->stopped = true;
     ff_mutex_unlock(&q->mutex);
 
     if (attached)
@@ -616,11 +620,12 @@ static void queue_work(MediaCodecDecContext *s)
         uint8_t *data;
         size_t size = 0;
         int32_t index = 0;
-        bool unused, refeed = false;
+        bool unused, stopped, refeed = false;
         int ret = AVERROR_EXTERNAL;
 
         ff_mutex_lock(&q->mutex);
-        unused = av_fifo_read(q->unused, &index, 1) >= 0;
+        unused  = av_fifo_read(q->unused, &index, 1) >= 0;
+        stopped = q->stopped;
         if (!unused && q->refeed && !q->failed && av_fifo_can_read(q->input)) {
             refeed = av_fifo_read(q->kept, &pkt, 1) >= 0;
             if (refeed)
@@ -631,7 +636,8 @@ static void queue_work(MediaCodecDecContext *s)
         ff_mutex_unlock(&q->mutex);
 
         if (unused) {
-            ff_AMediaCodec_releaseOutputBuffer(s->codec, index, 0);
+            if (!stopped)
+                ff_AMediaCodec_releaseOutputBuffer(s->codec, index, 0);
             continue;
         }
         if (!refeed)
@@ -811,7 +817,8 @@ static void mediacodec_buffer_release(void *opaque, uint8_t *data)
         ff_mutex_lock(&q->switch_lock);
         ff_mutex_lock(&q->mutex);
         waiting_remove(q, buffer);
-        index = buffer->index;
+        /* The window that the consumer closed at the end, for example */
+        index = q->stopped ? -1 : buffer->index;
         ff_mutex_unlock(&q->mutex);
         if (!released && buffer->serial == atomic_load(&ctx->serial)) {
             if (index >= 0)
