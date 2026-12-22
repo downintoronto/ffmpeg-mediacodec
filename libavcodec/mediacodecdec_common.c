@@ -844,8 +844,18 @@ static int zero_copy_attach(AVHWFramesContext *frames, void *native_window)
     MediaCodecDecQueue *q = s->queue;
     int ret = 0;
 
-    if (!native_window)
-        return AVERROR(EINVAL);
+    /* The consumer is about to close its window. The codec fails as soon as it
+     * notices, so leave it alone from now on. */
+    if (!native_window) {
+        ff_mutex_lock(&q->switch_lock);
+        ff_mutex_lock(&q->mutex);
+        if (q->attached)
+            q->stopped = true;
+        ff_cond_broadcast(&q->cond);
+        ff_mutex_unlock(&q->mutex);
+        ff_mutex_unlock(&q->switch_lock);
+        return 0;
+    }
 
     ff_mutex_lock(&q->switch_lock);
 
@@ -898,6 +908,7 @@ static int zero_copy_render(AVHWFramesContext *frames, const AVFrame *frame, int
     MediaCodecDecContext *s = buffer->ctx;
     MediaCodecDecQueue *q = s->queue;
     ssize_t index;
+    bool stopped;
     int ret;
 
     if (atomic_fetch_add(&buffer->released, 1))
@@ -915,19 +926,23 @@ static int zero_copy_render(AVHWFramesContext *frames, const AVFrame *frame, int
         ff_mutex_unlock(&q->switch_lock);
 
         ff_mutex_lock(&q->mutex);
-        if (buffer->index >= 0 || !q->attached || q->failed || timeouts >= 100)
+        if (buffer->index >= 0 || !q->attached || q->failed || q->stopped || timeouts >= 100)
             break;
         if (!(q->refeed && av_fifo_can_read(q->input)) && !av_fifo_can_read(q->unused) &&
             ff_cond_timedwait(&q->cond, &q->mutex, &ts))
             timeouts++;
         ff_mutex_unlock(&q->mutex);
     }
-    index = q->attached ? buffer->index : -1;
+    stopped = q->stopped;
+    index   = q->attached && !stopped ? buffer->index : -1;
     waiting_remove(q, buffer);
     ff_mutex_unlock(&q->mutex);
 
     if (index >= 0) {
         ret = ff_AMediaCodec_releaseOutputBufferAtTime(s->codec, index, timestamp);
+    } else if (stopped) {
+        av_log(frames, AV_LOG_ERROR, "The decoder has stopped\n");
+        ret = AVERROR_EXTERNAL;
     } else {
         av_log(frames, AV_LOG_ERROR, "The decoder did not deliver the picture at %"PRId64" us\n",
                buffer->pts);
