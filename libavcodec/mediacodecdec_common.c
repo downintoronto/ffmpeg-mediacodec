@@ -2097,7 +2097,20 @@ int ff_mediacodec_dec_close(AVCodecContext *avctx, MediaCodecDecContext *s)
         return 0;
 
     if (s->codec) {
-        if (atomic_load(&s->hw_buffer_count) == 0) {
+        bool consumer = false;
+
+        /* After a picture was rendered, the consumer still has to read it, and it is in a
+         * buffer of this codec. Encoders can fail if the codec is stopped before that. The
+         * consumer has a reference, so the codec is deleted once it is done, too. */
+        if (s->zero_copy && s->queue) {
+            ff_mutex_lock(&s->queue->mutex);
+            consumer = s->queue->attached && !s->queue->stopped;
+            ff_mutex_unlock(&s->queue->mutex);
+        }
+
+        if (consumer) {
+            av_log(avctx, AV_LOG_DEBUG, "Not stopping MediaCodec (its pictures are still in use)\n");
+        } else if (atomic_load(&s->hw_buffer_count) == 0) {
             ff_AMediaCodec_stop(s->codec);
             av_log(avctx, AV_LOG_DEBUG, "MediaCodec %p stopped\n", s->codec);
         } else {
