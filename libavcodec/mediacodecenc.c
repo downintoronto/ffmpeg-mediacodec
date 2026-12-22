@@ -143,6 +143,7 @@ typedef struct MediaCodecEncContext {
     FFDTSGen dts_gen;
 
     int bitrate_mode;
+    int32_t bitrate;            ///< what the codec was asked for, 0 if that has no influence
     int level;
     int pts_as_dts;
     int extract_extradata;
@@ -586,6 +587,41 @@ static void mediacodec_uninit_async_state(AVCodecContext *avctx)
 }
 
 static int mediacodec_generate_extradata(AVCodecContext *avctx, const FFAMediaFormat *format);
+
+/* Start the codec with the bitrate that it was asked for. On some devices Android has a
+ * minimum quality for VBR up to 1920x1080, and raises the bitrate in configure(), for
+ * example from 2 to 7.5 Mbps. It leaves changes after that alone. */
+static int mediacodec_start(AVCodecContext *avctx)
+{
+    MediaCodecEncContext *s = avctx->priv_data;
+    FFAMediaFormat *format;
+    int32_t bitrate = 0;
+    int ret = ff_AMediaCodec_start(s->codec);
+
+    if (ret < 0 || !s->bitrate)
+        return ret;
+
+    format = ff_AMediaCodec_getOutputFormat(s->codec);
+    if (!format)
+        return ret;
+    ff_AMediaFormat_getInt32(format, "bitrate", &bitrate);
+    ff_AMediaFormat_delete(format);
+    if (bitrate <= s->bitrate)
+        return ret;
+
+    av_log(avctx, s->is_helper ? AV_LOG_DEBUG : AV_LOG_VERBOSE,
+           "Android raised the bitrate from %d to %d, setting it again\n", s->bitrate, bitrate);
+    format = ff_AMediaFormat_new(s->use_ndk_codec);
+    if (!format)
+        return AVERROR(ENOMEM);
+    ff_AMediaFormat_setInt32(format, "video-bitrate", s->bitrate);
+    if (ff_AMediaCodec_setParameters(s->codec, format) < 0)
+        av_log(avctx, AV_LOG_WARNING, "Android raised the bitrate from %d to %d, and it cannot be changed\n",
+               s->bitrate, bitrate);
+    ff_AMediaFormat_delete(format);
+
+    return ret;
+}
 
 static int mediacodec_set_qp_range(AVCodecContext *avctx,
                                    FFAMediaFormat *format)
@@ -1145,6 +1181,10 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
     if (ret < 0)
         goto bailout;
 
+    /* Without an influence on the quality it does not matter what becomes of it */
+    if (s->qp < 0 && s->bitrate_mode != BITRATE_MODE_CQ)
+        ff_AMediaFormat_getInt32(format, "bitrate", &s->bitrate);
+
     ret = ff_AMediaCodec_getConfigureFlagEncode(s->codec);
     ret = ff_AMediaCodec_configure(s->codec, format, s->window, NULL, ret);
     if (ret) {
@@ -1203,7 +1243,7 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         goto bailout;
     }
 
-    ret = ff_AMediaCodec_start(s->codec);
+    ret = mediacodec_start(avctx);
     if (ret) {
         av_log(avctx, AV_LOG_ERROR, "MediaCodec failed to start, %s\n",
                av_err2str(ret));
@@ -1721,7 +1761,7 @@ static int mediacodec_restart(AVCodecContext *avctx, const FFAMediaFormat *forma
         ret = ff_AMediaCodec_configure(s->codec, format, s->window, NULL,
                                        ff_AMediaCodec_getConfigureFlagEncode(s->codec));
     if (ret >= 0)
-        ret = ff_AMediaCodec_start(s->codec);
+        ret = mediacodec_start(avctx);
     if (ret < 0)
         av_log(avctx, AV_LOG_ERROR, "Failed to restart MediaCodec, %s\n", av_err2str(ret));
 
@@ -1954,7 +1994,7 @@ static av_cold void mediacodec_flush(AVCodecContext *avctx)
     ff_mutex_unlock(&s->input_mutex);
 
     // MediaCodec delivers input buffers only after start().
-    s->flush_error = ff_AMediaCodec_start(s->codec);
+    s->flush_error = mediacodec_start(avctx);
     if (s->flush_error >= 0 && s->zero_copy)
         s->flush_error = start_collecting(avctx);
     if (s->flush_error < 0)
