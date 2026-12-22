@@ -59,7 +59,7 @@ void ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar_64x32Tile2m8ka(AVCod
                                                      FFAMediaCodecBufferInfo *info,
                                                      AVFrame *frame);
 
-/* Returns a negative error code if the buffer is smaller than its layout requires */
+/** Returns a negative error code if the buffer is smaller than its layout requires */
 int ff_mediacodec_sw_buffer_copy_p010(AVCodecContext *avctx,
                                       MediaCodecDecContext *s,
                                       const uint8_t *data,

@@ -340,7 +340,7 @@ static int mediacodec_init_bsf(AVCodecContext *avctx)
 
 /* Where the codec expects the planes in its input buffers. Before Android 9 there
  * is no way to ask, so assume that they follow each other without gaps. */
-static void mediacodec_init_input_layout(AVCodecContext *avctx)
+static av_cold void mediacodec_init_input_layout(AVCodecContext *avctx)
 {
     MediaCodecEncContext *s = avctx->priv_data;
     FFAMediaFormat *format;
@@ -768,7 +768,7 @@ static void scale_padding(int to, int from, int *before, int *after)
 }
 
 /* Find out what has to be done to the pictures on their way into the stream */
-static void mediacodec_init_transform(AVCodecContext *avctx)
+static av_cold void mediacodec_init_transform(AVCodecContext *avctx)
 {
     MediaCodecEncContext *s = avctx->priv_data;
     const AVMediaCodecFramesContext *hwctx = get_frames_hwctx(avctx);

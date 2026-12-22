@@ -109,7 +109,7 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx,
                            const char *mime,
                            FFAMediaFormat *format);
 
-/* Returns the index of an input buffer, or a negative value without one. */
+/** Returns the index of an input buffer, or a negative value without one. */
 ssize_t ff_mediacodec_dec_dequeue_input(MediaCodecDecContext *s, int64_t timeout_us);
 
 int ff_mediacodec_dec_send(AVCodecContext *avctx,

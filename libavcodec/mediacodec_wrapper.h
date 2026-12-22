@@ -373,14 +373,14 @@ static inline int ff_AMediaCodec_cleanOutputBuffers(FFAMediaCodec *codec)
     return codec->cleanOutputBuffers(codec);
 }
 
-/* Make a running decoder render into another window. Success does not mean that
+/** Make a running decoder render into another window. Success does not mean that
  * the pictures it has already decoded can still be rendered, flush it before. */
 static inline int ff_AMediaCodec_setOutputSurface(FFAMediaCodec *codec, void *native_window)
 {
     return codec->setOutputSurface ? codec->setOutputSurface(codec, native_window) : AVERROR(ENOSYS);
 }
 
-/* Create the input window of an encoder, between configure() and start().
+/** Create the input window of an encoder, between configure() and start().
  * To be released with ANativeWindow_release(). */
 static inline int ff_AMediaCodec_createInputSurface(FFAMediaCodec *codec, void **native_window)
 {

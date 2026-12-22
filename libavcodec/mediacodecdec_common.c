@@ -651,7 +651,7 @@ static void queue_work(MediaCodecDecContext *s)
         }
         av_buffer_unref(&pkt.buf);
         if (ret < 0) {
-            av_log(NULL, AV_LOG_ERROR, "Failed to send a packet to %s again\n", s->codec_name);
+            av_log(s->codec, AV_LOG_ERROR, "Failed to send a packet to %s again\n", s->codec_name);
             queue_fail(q);
             return;
         }
@@ -828,7 +828,7 @@ static void mediacodec_buffer_release(void *opaque, uint8_t *data)
         ff_mutex_unlock(&q->switch_lock);
     } else if (!released && (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial))) {
         atomic_fetch_sub(&ctx->hw_buffer_count, 1);
-        av_log(NULL, AV_LOG_DEBUG,
+        av_log(ctx->codec, AV_LOG_DEBUG,
                "Releasing output buffer %zd (%p) ts=%"PRId64" on free() [%d pending]\n",
                buffer->index, buffer, buffer->pts, atomic_load(&ctx->hw_buffer_count));
         ff_AMediaCodec_releaseOutputBuffer(ctx->codec, buffer->index, 0);
