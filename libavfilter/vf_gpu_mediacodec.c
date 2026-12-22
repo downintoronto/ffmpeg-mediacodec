@@ -233,6 +233,7 @@ typedef struct GPURenderer {
 
     AImageReader *image_reader;
     ANativeWindow *reader_window;
+    int attached;               ///< the source renders into reader_window
     AVMutex mutex;
     AVCond  cond;
     int nb_images;                      // that have arrived but were not acquired
@@ -1273,7 +1274,11 @@ static int renderer_attach(AVHWFramesContext *frames, void *native_window)
     AVHWFramesContext *source = (AVHWFramesContext *)r->source->data;
     const AVMediaCodecFramesContext *hwctx = source->hwctx;
     AImageReader_ImageListener listener = { .context = r, .onImageAvailable = on_image };
+    int ret;
 
+    /* Nothing is drawn into the window unless the encoder asks for a frame */
+    if (!native_window)
+        return 0;
     if (r->surface != EGL_NO_SURFACE)
         return AVERROR(EBUSY);
 
@@ -1297,7 +1302,9 @@ static int renderer_attach(AVHWFramesContext *frames, void *native_window)
         return AVERROR_EXTERNAL;
     }
 
-    return hwctx->attach(source, r->reader_window);
+    ret = hwctx->attach(source, r->reader_window);
+    r->attached = ret >= 0;
+    return ret;
 }
 
 static void renderer_free(GPURenderer **pr)
@@ -1311,6 +1318,11 @@ static void renderer_free(GPURenderer **pr)
         while (r->nb_pending)
             release_oldest(r);
         restore_current(r);
+    }
+    if (r->attached) {
+        AVHWFramesContext *source = (AVHWFramesContext *)r->source->data;
+        const AVMediaCodecFramesContext *hwctx = source->hwctx;
+        hwctx->attach(source, NULL);
     }
     if (r->image_reader)
         r->reader.delete(r->image_reader);
