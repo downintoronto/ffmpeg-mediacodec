@@ -4,6 +4,7 @@ releases are sorted from youngest to oldest.
 version <next>:
 - scale_mediacodec and transpose_mediacodec filters
 - gpu_mediacodec filter
+- zero-copy transcoding and 10-bit encoding with MediaCodec
 
 
 version 9.1:
