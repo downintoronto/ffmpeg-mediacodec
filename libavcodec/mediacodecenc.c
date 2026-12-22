@@ -236,12 +236,6 @@ static void mediacodec_output_format(AVCodecContext *avctx)
     MediaCodecEncContext *s = avctx->priv_data;
     FFAMediaFormat *out_format = ff_AMediaCodec_getOutputFormat(s->codec);
 
-    if (!s->name) {
-        s->name = ff_AMediaCodec_getName(s->codec);
-        if (s->name && (av_strstart(s->name, "c2.android.", NULL) || av_strstart(s->name, "OMX.google.", NULL)))
-            av_log(avctx, AV_LOG_WARNING, "The device has no hardware encoder for this, %s works in software. "
-                   "Other encoders are probably better at that\n", s->name);
-    }
     mediacodec_dump_format(avctx, out_format);
     ff_AMediaFormat_delete(out_format);
 }
@@ -608,6 +602,14 @@ static int mediacodec_set_qp_range(AVCodecContext *avctx,
 
     const int max_qp = avctx->codec_id == AV_CODEC_ID_H264 ||
                        avctx->codec_id == AV_CODEC_ID_HEVC ? 51 : 255;
+    /* The rate control of Qualcomm's encoders goes down to a quantizer of 0 while
+     * the picture is black, spends far too much on the first frame after that, and
+     * makes up for it with the highest quantizer for up to 2 seconds. A lower limit
+     * of 15 avoids that. It costs very little quality, but easy video at a high
+     * bitrate then gives a smaller file than asked for. */
+    const int qualcomm = s->name && (av_strstart(s->name, "c2.qti.", NULL) ||
+                                     av_strstart(s->name, "OMX.qcom.", NULL));
+    const int default_min = max_qp == 51 && qualcomm ? DEFAULT_MIN_QP : -1;
     /* For I, P and B frames. MediaCodec has no mode for a constant quantizer, but if
      * both limits are the same, the rate control has no choice. */
     const int limits[3][2] = {
@@ -620,10 +622,15 @@ static int mediacodec_set_qp_range(AVCodecContext *avctx,
     }
 
     for (int i = 0; i < FF_ARRAY_ELEMS(limits); i++) {
-        const int min = limits[i][0] >= 0 ? limits[i][0] : avctx->qmin >= 0 ? avctx->qmin : s->qp;
         const int max = limits[i][1] >= 0 ? limits[i][1] : avctx->qmax >= 0 ? avctx->qmax : s->qp;
+        const int given = limits[i][0] >= 0 ? limits[i][0] : avctx->qmin >= 0 ? avctx->qmin : s->qp;
+        const int min = given >= 0 || default_min < 0 ? given :
+                        max >= 0 ? FFMIN(default_min, max) : default_min;
         char key[64];
 
+        if (min != given)
+            av_log(avctx, AV_LOG_VERBOSE, "Lower limit for the quantizer of %c frames: %d by default, "
+                   "-qmin 0 removes it\n", "IPB"[i], min);
         if (min >= 0) {
             snprintf(key, sizeof(key), "video-qp-%c-min", "ipb"[i]);
             ff_AMediaFormat_setInt32(format, key, min);
@@ -635,9 +642,7 @@ static int mediacodec_set_qp_range(AVCodecContext *avctx,
 
         /* Older encoders of Qualcomm (seen with Android 15) ignore these entries and
          * have their own. A single one of them is not enough: they take a missing upper
-         * limit for 0. Their rate control also needs a lower limit. While the picture
-         * is black it goes down to 0, spends far too much on the first frame after that,
-         * and makes up for it with the highest quantizer for up to 2 seconds. */
+         * limit for 0. */
         if (max_qp == 51) {
             snprintf(key, sizeof(key), "vendor.qti-ext-enc-qp-range.qp-%c-min", "ipb"[i]);
             ff_AMediaFormat_setInt32(format, key, min >= 0 ? min : max >= 0 ? FFMIN(DEFAULT_MIN_QP, max) : DEFAULT_MIN_QP);
@@ -996,6 +1001,12 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         av_log(avctx, AV_LOG_ERROR, "Failed to create encoder for type %s\n",
                codec_mime);
         return AVERROR_EXTERNAL;
+    }
+    if (!s->name) {
+        s->name = ff_AMediaCodec_getName(s->codec);
+        if (s->name && (av_strstart(s->name, "c2.android.", NULL) || av_strstart(s->name, "OMX.google.", NULL)))
+            av_log(avctx, AV_LOG_WARNING, "The device has no hardware encoder for this, %s works in software. "
+                   "Other encoders are probably better at that\n", s->name);
     }
 
     format = ff_AMediaFormat_new(s->use_ndk_codec);

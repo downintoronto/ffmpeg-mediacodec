@@ -3644,9 +3644,11 @@ HEVC. The bitrate then has no influence on the quality. This sets the limits
 below, which take precedence if they are given too. It needs a codec that respects
 them.
 
-Older encoders of Qualcomm get a lower limit of 15 by default, because their rate
-control otherwise ruins the first seconds after a black picture. @option{qmin}
-changes it.
+Encoders of Qualcomm get a lower limit of 15 for H.264 and HEVC by default,
+because their rate control otherwise ruins the first seconds after a black
+picture. It costs very little quality, but easy video at a high bitrate then gives
+a smaller file than asked for. @option{qmin} changes the limit, @code{-qmin 0}
+removes it.
 
 @item qp_i_min @var{integer}
 Minimum quantization parameter for I frame.
