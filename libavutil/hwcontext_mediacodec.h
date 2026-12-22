@@ -80,8 +80,11 @@ typedef struct AVMediaCodecFramesContext {
      * Choose the window that all frames are rendered into. This has to be done
      * once, before the first frame is rendered, and may take a moment.
      *
+     * Call it again with NULL before the window is closed. The frames cannot be
+     * rendered after that, and the producer drops them.
+     *
      * @param native_window ANativeWindow, for example the input surface of an
-     *                      encoder. The producer keeps its own reference.
+     *                      encoder, or NULL. The producer keeps its own reference.
      * @return 0 on success, AVERROR(EBUSY) if there is a window already, or
      *         another negative error code
      */
