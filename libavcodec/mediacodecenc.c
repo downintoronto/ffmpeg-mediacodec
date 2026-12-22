@@ -1892,6 +1892,11 @@ static av_cold int mediacodec_close(AVCodecContext *avctx)
     MediaCodecEncContext *s = avctx->priv_data;
 
     stop_collecting(avctx);
+    if (s->attached) {      // the window closes with the codec
+        AVHWFramesContext *frames = (AVHWFramesContext *)avctx->hw_frames_ctx->data;
+        const AVMediaCodecFramesContext *hwctx = frames->hwctx;
+        hwctx->attach(frames, NULL);
+    }
     if (s->codec) {
         ff_AMediaCodec_stop(s->codec);
         ff_AMediaCodec_delete(s->codec);
