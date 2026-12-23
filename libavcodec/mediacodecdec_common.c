@@ -747,16 +747,18 @@ static ssize_t mediacodec_dec_dequeue_output(MediaCodecDecContext *s, FFAMediaCo
 
 /* The generic code has taken everything from the last packet, but that is rarely the one that
  * this frame comes from. */
-static void set_frame_times(const AVCodecContext *avctx, const MediaCodecDecContext *s,
-                            const FFAMediaCodecBufferInfo *info, AVFrame *frame)
+static void set_packet_props(const AVCodecContext *avctx, const MediaCodecDecContext *s,
+                             const FFAMediaCodecBufferInfo *info, AVFrame *frame)
 {
     const int nb_sent = FFMIN(s->nb_sent, FF_ARRAY_ELEMS(s->sent));
 
     frame->pts = info->presentationTimeUs;
     if (avctx->pkt_timebase.num && avctx->pkt_timebase.den)
         frame->pts = av_rescale_q(frame->pts, AV_TIME_BASE_Q, avctx->pkt_timebase);
-    if (avctx->codec_type == AVMEDIA_TYPE_VIDEO)
+    if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
         frame->duration = 0;
+        frame->flags   &= ~AV_FRAME_FLAG_DISCARD;
+    }
 
     for (int i = 0; i < nb_sent; i++) {
         const int n = (s->nb_sent - 1 - i) % FF_ARRAY_ELEMS(s->sent);   // the newest first
@@ -764,8 +766,11 @@ static void set_frame_times(const AVCodecContext *avctx, const MediaCodecDecCont
             continue;
         if (s->sent[n].made_up)
             frame->pts = AV_NOPTS_VALUE;
-        if (avctx->codec_type == AVMEDIA_TYPE_VIDEO)
+        if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
             frame->duration = s->sent[n].duration;
+            if (s->sent[n].discard)
+                frame->flags |= AV_FRAME_FLAG_DISCARD;
+        }
         break;
     }
 }
@@ -1057,7 +1062,7 @@ static int mediacodec_wrap_hw_buffer(AVCodecContext *avctx,
     frame->format = avctx->pix_fmt;
     frame->sample_aspect_ratio = avctx->sample_aspect_ratio;
 
-    set_frame_times(avctx, s, info, frame);
+    set_packet_props(avctx, s, info, frame);
     frame->pkt_dts = AV_NOPTS_VALUE;
     frame->color_range = avctx->color_range;
     frame->color_primaries = avctx->color_primaries;
@@ -1163,7 +1168,7 @@ static int mediacodec_wrap_sw_audio_buffer(AVCodecContext *avctx,
      * on the last avpacket received which is not in sync with the frame:
      *   * N avpackets can be pushed before 1 frame is actually returned
      *   * 0-sized avpackets are pushed to flush remaining frames at EOS */
-    set_frame_times(avctx, s, info, frame);
+    set_packet_props(avctx, s, info, frame);
     frame->pkt_dts = AV_NOPTS_VALUE;
     frame->flags |= AV_FRAME_FLAG_KEY;
 
@@ -1211,7 +1216,7 @@ static int mediacodec_wrap_sw_video_buffer(AVCodecContext *avctx,
      * on the last avpacket received which is not in sync with the frame:
      *   * N avpackets can be pushed before 1 frame is actually returned
      *   * 0-sized avpackets are pushed to flush remaining frames at EOS */
-    set_frame_times(avctx, s, info, frame);
+    set_packet_props(avctx, s, info, frame);
     frame->pkt_dts = AV_NOPTS_VALUE;
 
     av_log(avctx, AV_LOG_TRACE,
@@ -1821,6 +1826,7 @@ static int mediacodec_dec_send_packet(AVCodecContext *avctx, MediaCodecDecContex
             s->sent[n].pts      = pts;
             s->sent[n].duration = pkt->duration;
             s->sent[n].made_up  = pkt->pts == AV_NOPTS_VALUE;
+            s->sent[n].discard  = pkt->flags & AV_PKT_FLAG_DISCARD;
         }
 
         if (need_draining) {

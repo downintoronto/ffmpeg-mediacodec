@@ -81,6 +81,7 @@ typedef struct MediaCodecDecContext {
         int64_t pts;            // that the codec got, in microseconds
         int64_t duration;
         bool made_up;           // the packet had no timestamp
+        bool discard;           // the frame is not meant to be shown
     } sent[128];
     uint64_t nb_sent;
     bool warned_no_pts;
