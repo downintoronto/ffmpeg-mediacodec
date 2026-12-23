@@ -1243,6 +1243,14 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         goto bailout;
     }
 
+    /* With 8K there may be no resources for two running encoders, so the one that
+     * makes the headers has to be gone before this one starts */
+    if (s->zero_copy) {
+        ret = mediacodec_generate_extradata(avctx, format);
+        if (ret < 0)
+            goto bailout;
+    }
+
     ret = mediacodec_start(avctx);
     if (ret) {
         av_log(avctx, AV_LOG_ERROR, "MediaCodec failed to start, %s\n",
@@ -1250,13 +1258,10 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         goto bailout;
     }
 
-    if (s->zero_copy) {
+    if (s->zero_copy)
         ret = start_collecting(avctx);
-        if (ret < 0)
-            goto bailout;
-    }
-
-    ret = mediacodec_generate_extradata(avctx, format);
+    else
+        ret = mediacodec_generate_extradata(avctx, format);
 
 bailout:
     if (format)
